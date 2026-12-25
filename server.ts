@@ -1,0 +1,1748 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import dotenv from 'dotenv';
+import express, { type Request, type Response } from 'express';
+
+dotenv.config();
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const isProduction = process.env.NODE_ENV === 'production';
+const PORT = Number(process.env.PORT || 3000);
+
+interface OrganizerRecord {
+  id: 'manoella' | 'arthur';
+  displayName: string;
+  normalizedName: string;
+  envVar: 'ADMIN_MANOELLA_PASSWORD' | 'ADMIN_ARTHUR_PASSWORD';
+}
+
+interface StoredCredential {
+  salt: string;
+  hashHex: string;
+}
+
+interface CredentialsFile {
+  master?: StoredCredential;
+  manoella?: StoredCredential;
+  arthur?: StoredCredential;
+}
+
+interface ActiveSession {
+  organizerId: OrganizerRecord['id'];
+  displayName: string;
+  expiresAt: number;
+}
+
+const ORGANIZERS: OrganizerRecord[] = [
+  {
+    id: 'manoella',
+    displayName: 'Manoella Mocelin',
+    normalizedName: 'manoella mocelin',
+    envVar: 'ADMIN_MANOELLA_PASSWORD',
+  },
+  {
+    id: 'arthur',
+    displayName: 'Arthur Staub',
+    normalizedName: 'arthur staub',
+    envVar: 'ADMIN_ARTHUR_PASSWORD',
+  },
+];
+
+const SESSION_TTL_MS = 1000 * 60 * 60 * 4; // 4 hours
+const SESSION_SECRET =
+  process.env.ADMIN_SESSION_SECRET?.trim() ||
+  crypto.randomBytes(32).toString('hex');
+
+const CREDENTIALS_STORE_PATH = path.resolve(
+  __dirname,
+  '.royal-cup-admin-creds.json',
+);
+const REGISTRATIONS_STORE_PATH = path.resolve(
+  __dirname,
+  '.royal-cup-registrations.json',
+);
+const PAYMENT_CONFIG_STORE_PATH = path.resolve(
+  __dirname,
+  '.royal-cup-payment-config.json',
+);
+const SETTINGS_STORE_PATH = path.resolve(
+  __dirname,
+  '.royal-cup-settings.json',
+);
+const DEFAULT_FEE_CENTS = 4000; // R$ 40,00 per athlete
+const STATIC_PIX_TXID = 'ROYALCUPPOA';
+
+type PaymentStatusServer = 'awaiting_payment' | 'under_review' | 'paid';
+
+interface ServerPaymentConfig {
+  cnpjKey: string; // 14 digits only
+  merchantName: string;
+  merchantCity: string;
+  bankName: string;
+  feeCents: number;
+  debitCardEnabled: boolean;
+  checkoutUrl: string;
+  updatedAt: string;
+  updatedBy: string;
+}
+
+interface ServerAthleteRegistration {
+  id: string;
+  fullName: string;
+  age: number;
+  phone: string;
+  jerseyNumber: number;
+  teamName: string;
+  teamId: string;
+  status: 'pending' | 'approved' | 'declined';
+  acceptedRegulation: boolean;
+  acceptedPrivacy: boolean;
+  goals: number;
+  createdAt: string;
+  paymentStatus: PaymentStatusServer;
+  paymentAmountCents: number;
+  paymentRef: string;
+  paymentTokenHash: string;
+  paymentPayerName?: string;
+  paymentReceiptRef?: string;
+  paymentPayerBank?: string;
+  paymentNotifiedAt?: string;
+  paymentConfirmedAt?: string;
+  paymentConfirmedBy?: string;
+}
+
+function readRegistrationsFile(): ServerAthleteRegistration[] {
+  try {
+    if (!fs.existsSync(REGISTRATIONS_STORE_PATH)) return [];
+    const raw = fs.readFileSync(REGISTRATIONS_STORE_PATH, 'utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return (parsed as Partial<ServerAthleteRegistration>[]).map((item) => ({
+      id: String(item.id ?? ''),
+      fullName: String(item.fullName ?? ''),
+      age: Number(item.age ?? 18),
+      phone: String(item.phone ?? ''),
+      jerseyNumber: Number(item.jerseyNumber ?? 0),
+      teamName: String(item.teamName ?? ''),
+      teamId: String(item.teamId ?? ''),
+      status:
+        item.status === 'approved' || item.status === 'declined'
+          ? item.status
+          : 'pending',
+      acceptedRegulation: Boolean(item.acceptedRegulation),
+      acceptedPrivacy: Boolean(item.acceptedPrivacy),
+      goals: Number(item.goals ?? 0),
+      createdAt: String(item.createdAt ?? new Date().toISOString()),
+      paymentStatus:
+        item.paymentStatus === 'paid' || item.paymentStatus === 'under_review'
+          ? item.paymentStatus
+          : 'awaiting_payment',
+      paymentAmountCents:
+        typeof item.paymentAmountCents === 'number' &&
+        Number.isFinite(item.paymentAmountCents) &&
+        item.paymentAmountCents > 0
+          ? Math.floor(item.paymentAmountCents)
+          : DEFAULT_FEE_CENTS,
+      paymentRef: String(item.paymentRef ?? ''),
+      paymentTokenHash: String(item.paymentTokenHash ?? ''),
+      paymentPayerName: item.paymentPayerName
+        ? String(item.paymentPayerName)
+        : undefined,
+      paymentReceiptRef: item.paymentReceiptRef
+        ? String(item.paymentReceiptRef)
+        : undefined,
+      paymentPayerBank: item.paymentPayerBank
+        ? String(item.paymentPayerBank)
+        : undefined,
+      paymentNotifiedAt: item.paymentNotifiedAt
+        ? String(item.paymentNotifiedAt)
+        : undefined,
+      paymentConfirmedAt: item.paymentConfirmedAt
+        ? String(item.paymentConfirmedAt)
+        : undefined,
+      paymentConfirmedBy: item.paymentConfirmedBy
+        ? String(item.paymentConfirmedBy)
+        : undefined,
+    }));
+  } catch {
+    return [];
+  }
+}
+
+function writeRegistrationsFile(items: ServerAthleteRegistration[]): void {
+  fs.writeFileSync(REGISTRATIONS_STORE_PATH, JSON.stringify(items, null, 2), {
+    mode: 0o600,
+    encoding: 'utf8',
+  });
+}
+
+function sanitizeRegistrationForAdmin(item: ServerAthleteRegistration) {
+  const { paymentTokenHash: _hidden, ...safe } = item;
+  return safe;
+}
+
+function onlyDigitsServer(val: string): string {
+  return val.replace(/\D/g, '');
+}
+
+function formatCnpjServer(digits: string): string {
+  const clean = onlyDigitsServer(digits).slice(0, 14);
+  if (clean.length !== 14) return clean;
+  return `${clean.slice(0, 2)}.${clean.slice(2, 5)}.${clean.slice(5, 8)}/${clean.slice(8, 12)}-${clean.slice(12, 14)}`;
+}
+
+function isValidCnpjServer(value: string): boolean {
+  const digits = onlyDigitsServer(value);
+  if (digits.length !== 14) return false;
+  if (/^(\d)\1{13}$/.test(digits)) return false;
+
+  const calc = (slice: string, weights: number[]): number => {
+    let sum = 0;
+    for (let i = 0; i < weights.length; i += 1) {
+      sum += Number(slice[i]) * weights[i];
+    }
+    const mod = sum % 11;
+    return mod < 2 ? 0 : 11 - mod;
+  };
+
+  const d1 = calc(digits.slice(0, 12), [5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2]);
+  if (d1 !== Number(digits[12])) return false;
+
+  const d2 = calc(digits.slice(0, 13), [6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2]);
+  return d2 === Number(digits[13]);
+}
+
+function isValidPixKeyValueServer(raw: string): boolean {
+  const value = raw.trim();
+  if (value.length < 6 || value.length > 80) return false;
+  if (/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(value)) return true;
+  if (
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+      value,
+    )
+  ) {
+    return true;
+  }
+  if (/[a-zA-ZÀ-ÿ]/.test(value)) return false;
+  const digits = onlyDigitsServer(value);
+  if (/^(\d)\1+$/.test(digits)) return false;
+  if (digits.length === 14 && isValidCnpjServer(digits)) return true;
+  if (digits.length === 11 || digits.length === 10) return true;
+  if ((digits.length === 12 || digits.length === 13) && digits.startsWith('55')) {
+    return true;
+  }
+  return false;
+}
+
+function isSafeHttpsUrl(value: string): boolean {
+  if (!value.trim()) return false;
+  try {
+    const parsed = new URL(value.trim());
+    return parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function readPaymentConfigFile(): Partial<ServerPaymentConfig> {
+  try {
+    if (!fs.existsSync(PAYMENT_CONFIG_STORE_PATH)) return {};
+    const raw = fs.readFileSync(PAYMENT_CONFIG_STORE_PATH, 'utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === 'object'
+      ? (parsed as Partial<ServerPaymentConfig>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function writePaymentConfigFile(config: ServerPaymentConfig): void {
+  fs.writeFileSync(PAYMENT_CONFIG_STORE_PATH, JSON.stringify(config, null, 2), {
+    mode: 0o600,
+    encoding: 'utf8',
+  });
+}
+
+interface ServerRegulationArticle {
+  id: string;
+  title: string;
+  content: string;
+}
+
+interface ServerSiteSettings {
+  whatsappNumber: string;
+  instagramHandle: string;
+  contactEmail: string;
+  locationVenue: string;
+  regulationTitle: string;
+  regulationSummary: string;
+  regulationUpdatedAt: string;
+  regulationUpdatedBy: string;
+  regulationPdfUrl: string;
+  regulationPdfName: string;
+  regulationPdfDataUrl: string;
+  regulationArticles: ServerRegulationArticle[];
+  contactUpdatedAt: string;
+  contactUpdatedBy: string;
+  kickoffIsoDate: string;
+  kickoffUpdatedAt: string;
+  kickoffUpdatedBy: string;
+}
+
+function readSiteSettingsFile(): Partial<ServerSiteSettings> {
+  try {
+    if (!fs.existsSync(SETTINGS_STORE_PATH)) return {};
+    const raw = fs.readFileSync(SETTINGS_STORE_PATH, 'utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === 'object'
+      ? (parsed as Partial<ServerSiteSettings>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeSiteSettingsFile(settings: Partial<ServerSiteSettings>): void {
+  fs.writeFileSync(SETTINGS_STORE_PATH, JSON.stringify(settings, null, 2), {
+    mode: 0o600,
+    encoding: 'utf8',
+  });
+}
+
+function isSafePdfDataUrl(value: string): boolean {
+  if (!value) return true;
+  if (!value.startsWith('data:application/pdf;base64,')) return false;
+  // Cap raw base64 payload (~2MB PDF becomes ~2.7MB base64)
+  return value.length <= 3_000_000;
+}
+
+function isPaymentEnvManaged(): boolean {
+  return Boolean(process.env.PIX_CNPJ_KEY?.trim());
+}
+
+function getEffectivePaymentConfig(): ServerPaymentConfig {
+  const fileCfg = readPaymentConfigFile();
+  const envCnpj = onlyDigitsServer(process.env.PIX_CNPJ_KEY?.trim() || '');
+  const cnpjKey =
+    envCnpj && isValidCnpjServer(envCnpj)
+      ? envCnpj
+      : fileCfg.cnpjKey && isValidCnpjServer(fileCfg.cnpjKey)
+        ? onlyDigitsServer(fileCfg.cnpjKey)
+        : '';
+
+  const rawEnvCheckout = process.env.PAYMENT_GATEWAY_URL?.trim() || '';
+  const checkoutUrl = isSafeHttpsUrl(rawEnvCheckout)
+    ? rawEnvCheckout
+    : fileCfg.checkoutUrl && isSafeHttpsUrl(fileCfg.checkoutUrl)
+      ? fileCfg.checkoutUrl.trim()
+      : '';
+
+  const feeCents =
+    typeof fileCfg.feeCents === 'number' &&
+    Number.isInteger(fileCfg.feeCents) &&
+    fileCfg.feeCents >= 100 &&
+    fileCfg.feeCents <= 100000
+      ? fileCfg.feeCents
+      : DEFAULT_FEE_CENTS;
+
+  return {
+    cnpjKey,
+    merchantName: (
+      process.env.PIX_MERCHANT_NAME?.trim() ||
+      fileCfg.merchantName ||
+      'ROYAL CUP POA'
+    ).trim(),
+    merchantCity: (
+      process.env.PIX_MERCHANT_CITY?.trim() ||
+      fileCfg.merchantCity ||
+      'Porto Alegre'
+    ).trim(),
+    bankName: (
+      process.env.PIX_BANK_NAME?.trim() ||
+      fileCfg.bankName ||
+      'Nubank PJ'
+    ).trim(),
+    feeCents,
+    debitCardEnabled: Boolean(fileCfg.debitCardEnabled),
+    checkoutUrl,
+    updatedAt: typeof fileCfg.updatedAt === 'string' ? fileCfg.updatedAt : '',
+    updatedBy: typeof fileCfg.updatedBy === 'string' ? fileCfg.updatedBy : '',
+  };
+}
+
+function getStaticPixPayload(cfg: ServerPaymentConfig): string {
+  if (!cfg.cnpjKey || !isValidCnpjServer(cfg.cnpjKey)) return '';
+  return buildPixBrCode({
+    cnpjKey: cfg.cnpjKey,
+    merchantName: cfg.merchantName,
+    merchantCity: cfg.merchantCity,
+    amountCents: cfg.feeCents,
+    txId: STATIC_PIX_TXID,
+  });
+}
+
+function toPublicPaymentConfig(cfg: ServerPaymentConfig) {
+  const pixConfigured = Boolean(cfg.cnpjKey && isValidCnpjServer(cfg.cnpjKey));
+  return {
+    feeCents: cfg.feeCents,
+    pixConfigured,
+    pixPayload: pixConfigured ? getStaticPixPayload(cfg) : '',
+    envManaged: isPaymentEnvManaged(),
+    cnpjFormatted: pixConfigured ? formatCnpjServer(cfg.cnpjKey) : '',
+    merchantName: pixConfigured ? cfg.merchantName : '',
+    merchantCity: cfg.merchantCity,
+    bankName: cfg.bankName || 'Nubank PJ',
+    debitCardEnabled: Boolean(cfg.debitCardEnabled && cfg.checkoutUrl),
+    checkoutUrl: cfg.checkoutUrl,
+  };
+}
+
+function emvField(id: string, value: string): string {
+  const len = String(value.length).padStart(2, '0');
+  return `${id}${len}${value}`;
+}
+
+function sanitizePixAscii(input: string, maxLen: number): string {
+  return input
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^A-Za-z0-9 ]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toUpperCase()
+    .slice(0, maxLen);
+}
+
+function computeCrc16Ccitt(payload: string): string {
+  let crc = 0xffff;
+  for (let i = 0; i < payload.length; i += 1) {
+    crc ^= payload.charCodeAt(i) << 8;
+    for (let bit = 0; bit < 8; bit += 1) {
+      if ((crc & 0x8000) !== 0) {
+        crc = ((crc << 1) ^ 0x1021) & 0xffff;
+      } else {
+        crc = (crc << 1) & 0xffff;
+      }
+    }
+  }
+  return crc.toString(16).toUpperCase().padStart(4, '0');
+}
+
+function buildPixBrCode(params: {
+  cnpjKey: string;
+  merchantName: string;
+  merchantCity: string;
+  amountCents: number;
+  txId: string;
+}): string {
+  const key = onlyDigitsServer(params.cnpjKey);
+  if (!isValidCnpjServer(key)) return '';
+
+  const amountStr = (params.amountCents / 100).toFixed(2);
+  const name = sanitizePixAscii(params.merchantName, 25) || 'ROYAL CUP POA';
+  const city = sanitizePixAscii(params.merchantCity, 15) || 'PORTO ALEGRE';
+  const safeTxId =
+    params.txId
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, '')
+      .slice(0, 25) || 'ROYALCUPPOA';
+
+  const merchantAccountInfo =
+    emvField('00', 'br.gov.bcb.pix') + emvField('01', key);
+  const additionalDataField = emvField('05', safeTxId);
+
+  const withoutCrc =
+    emvField('00', '01') +
+    emvField('26', merchantAccountInfo) +
+    emvField('52', '0000') +
+    emvField('53', '986') +
+    emvField('54', amountStr) +
+    emvField('58', 'BR') +
+    emvField('59', name) +
+    emvField('60', city) +
+    emvField('62', additionalDataField) +
+    '6304';
+
+  return `${withoutCrc}${computeCrc16Ccitt(withoutCrc)}`;
+}
+
+// In-memory revoked/active session store keyed by token hash
+const activeSessions = new Map<string, ActiveSession>();
+
+// Short-lived tokens proving the caller passed the Master Password gate
+const MASTER_TOKEN_TTL_MS = 1000 * 60 * 15; // 15 minutes
+const activeMasterTokens = new Map<string, number>();
+
+// Lightweight IP rate limiter for login attempts
+const loginAttempts = new Map<string, { count: number; resetAt: number }>();
+const MAX_ATTEMPTS = 10;
+const WINDOW_MS = 1000 * 60 * 10; // 10 minutes
+
+// Lightweight IP rate limiter for public /pagamento lookups
+const lookupAttempts = new Map<string, { count: number; resetAt: number }>();
+const MAX_LOOKUP_ATTEMPTS = 30;
+const LOOKUP_WINDOW_MS = 1000 * 60 * 5; // 5 minutes
+
+function normalizeName(input: string): string {
+  return input
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ');
+}
+
+function hashToken(token: string): string {
+  return crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(token)
+    .digest('hex');
+}
+
+function deriveScryptHex(password: string, salt: string): string {
+  return crypto.scryptSync(password, salt, 64).toString('hex');
+}
+
+function timingSafeStringEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function timingSafeHexEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  const bufA = Buffer.from(a, 'hex');
+  const bufB = Buffer.from(b, 'hex');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function readCredentialsFile(): CredentialsFile {
+  try {
+    if (!fs.existsSync(CREDENTIALS_STORE_PATH)) return {};
+    const raw = fs.readFileSync(CREDENTIALS_STORE_PATH, 'utf8');
+    const parsed = JSON.parse(raw) as CredentialsFile;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeCredentialsFile(data: CredentialsFile): void {
+  fs.writeFileSync(CREDENTIALS_STORE_PATH, JSON.stringify(data, null, 2), {
+    mode: 0o600,
+    encoding: 'utf8',
+  });
+}
+
+function isAnyEnvPasswordSet(): boolean {
+  return ORGANIZERS.some((org) => Boolean(process.env[org.envVar]?.trim()));
+}
+
+function isOrganizerConfigured(org: OrganizerRecord): boolean {
+  if (process.env[org.envVar]?.trim()) return true;
+  const fileCreds = readCredentialsFile();
+  return Boolean(fileCreds[org.id]?.hashHex && fileCreds[org.id]?.salt);
+}
+
+function isSystemConfigured(): boolean {
+  return ORGANIZERS.some((org) => isOrganizerConfigured(org));
+}
+
+function isMasterEnvSet(): boolean {
+  return Boolean(process.env.ADMIN_MASTER_PASSWORD?.trim());
+}
+
+function isMasterConfigured(): boolean {
+  if (isMasterEnvSet()) return true;
+  const fileCreds = readCredentialsFile();
+  return Boolean(fileCreds.master?.hashHex && fileCreds.master?.salt);
+}
+
+function verifyMasterPassword(password: string): boolean {
+  const envMaster = process.env.ADMIN_MASTER_PASSWORD?.trim();
+  if (envMaster) {
+    return timingSafeStringEqual(password, envMaster);
+  }
+  const fileCreds = readCredentialsFile();
+  if (!fileCreds.master?.salt || !fileCreds.master?.hashHex) return false;
+  const candidateHex = deriveScryptHex(password, fileCreds.master.salt);
+  return timingSafeHexEqual(candidateHex, fileCreds.master.hashHex);
+}
+
+function createMasterToken(): string {
+  const token = crypto.randomBytes(24).toString('base64url');
+  activeMasterTokens.set(hashToken(token), Date.now() + MASTER_TOKEN_TTL_MS);
+  return token;
+}
+
+function hasValidMasterToken(req: Request): boolean {
+  const header = req.headers['x-master-token'];
+  if (typeof header !== 'string' || header.trim().length < 10) return false;
+  const key = hashToken(header.trim());
+  const expiresAt = activeMasterTokens.get(key);
+  if (!expiresAt) return false;
+  if (Date.now() > expiresAt) {
+    activeMasterTokens.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function verifyOrganizerPassword(org: OrganizerRecord, password: string): boolean {
+  const envPass = process.env[org.envVar]?.trim();
+  if (envPass) {
+    return timingSafeStringEqual(password, envPass);
+  }
+  const fileCreds = readCredentialsFile();
+  const stored = fileCreds[org.id];
+  if (!stored?.salt || !stored?.hashHex) return false;
+  const candidateHex = deriveScryptHex(password, stored.salt);
+  return timingSafeHexEqual(candidateHex, stored.hashHex);
+}
+
+function extractBearerToken(req: Request): string | null {
+  const header = req.headers.authorization;
+  if (!header || !header.startsWith('Bearer ')) return null;
+  const token = header.slice('Bearer '.length).trim();
+  return token.length > 10 ? token : null;
+}
+
+function getAuthenticatedSession(req: Request): ActiveSession | null {
+  const token = extractBearerToken(req);
+  if (!token) return null;
+  const key = hashToken(token);
+  const session = activeSessions.get(key);
+  if (!session) return null;
+  if (Date.now() > session.expiresAt) {
+    activeSessions.delete(key);
+    return null;
+  }
+  return session;
+}
+
+function checkRateLimit(req: Request): boolean {
+  const ip =
+    (typeof req.headers['x-forwarded-for'] === 'string'
+      ? req.headers['x-forwarded-for'].split(',')[0].trim()
+      : req.socket.remoteAddress) || 'unknown';
+  const now = Date.now();
+  const entry = loginAttempts.get(ip);
+  if (!entry || now > entry.resetAt) {
+    loginAttempts.set(ip, { count: 1, resetAt: now + WINDOW_MS });
+    return true;
+  }
+  if (entry.count >= MAX_ATTEMPTS) return false;
+  entry.count += 1;
+  return true;
+}
+
+function checkLookupRateLimit(req: Request): boolean {
+  const ip =
+    (typeof req.headers['x-forwarded-for'] === 'string'
+      ? req.headers['x-forwarded-for'].split(',')[0].trim()
+      : req.socket.remoteAddress) || 'unknown';
+  const now = Date.now();
+  const entry = lookupAttempts.get(ip);
+  if (!entry || now > entry.resetAt) {
+    lookupAttempts.set(ip, { count: 1, resetAt: now + LOOKUP_WINDOW_MS });
+    return true;
+  }
+  if (entry.count >= MAX_LOOKUP_ATTEMPTS) return false;
+  entry.count += 1;
+  return true;
+}
+
+function createSessionToken(org: OrganizerRecord): string {
+  const token = crypto.randomBytes(32).toString('base64url');
+  const key = hashToken(token);
+  activeSessions.set(key, {
+    organizerId: org.id,
+    displayName: org.displayName,
+    expiresAt: Date.now() + SESSION_TTL_MS,
+  });
+  return token;
+}
+
+async function startServer() {
+  const app = express();
+  app.disable('x-powered-by');
+  const defaultJsonParser = express.json({ limit: '64kb' });
+  app.use((req: Request, res: Response, next) => {
+    if (req.path === '/api/admin/settings') {
+      next();
+      return;
+    }
+    defaultJsonParser(req, res, next);
+  });
+
+  app.get('/api/admin/master-status', (_req: Request, res: Response) => {
+    res.json({
+      configured: isMasterConfigured(),
+      envManaged: isMasterEnvSet(),
+    });
+  });
+
+  app.post('/api/admin/master-claim', (req: Request, res: Response) => {
+    if (isMasterEnvSet() || isMasterConfigured()) {
+      res.status(403).json({
+        error: 'A senha mestre já está configurada.',
+      });
+      return;
+    }
+
+    const body = (req.body ?? {}) as { masterPassword?: unknown };
+    const masterPass =
+      typeof body.masterPassword === 'string' ? body.masterPassword.trim() : '';
+
+    if (masterPass.length < 6) {
+      res.status(400).json({
+        error: 'A senha mestre deve ter pelo menos 6 caracteres.',
+      });
+      return;
+    }
+
+    const salt = crypto.randomBytes(16).toString('hex');
+    const existing = readCredentialsFile();
+    existing.master = {
+      salt,
+      hashHex: deriveScryptHex(masterPass, salt),
+    };
+    writeCredentialsFile(existing);
+
+    const masterToken = createMasterToken();
+    res.json({ ok: true, masterToken });
+  });
+
+  app.post('/api/admin/master-verify', (req: Request, res: Response) => {
+    if (!checkRateLimit(req)) {
+      res.status(429).json({ ok: false });
+      return;
+    }
+
+    if (!isMasterConfigured()) {
+      res.status(409).json({ ok: false });
+      return;
+    }
+
+    const body = (req.body ?? {}) as { masterPassword?: unknown };
+    const rawMaster =
+      typeof body.masterPassword === 'string' ? body.masterPassword : '';
+
+    if (!rawMaster || !verifyMasterPassword(rawMaster)) {
+      res.status(401).json({ ok: false });
+      return;
+    }
+
+    const masterToken = createMasterToken();
+    res.json({ ok: true, masterToken });
+  });
+
+  app.get('/api/admin/status', (_req: Request, res: Response) => {
+    res.json({
+      configured: isSystemConfigured(),
+      envManaged: isAnyEnvPasswordSet(),
+    });
+  });
+
+  app.post('/api/admin/claim', (req: Request, res: Response) => {
+    if (!hasValidMasterToken(req)) {
+      res.status(401).json({
+        error: 'Valide a senha mestre antes de configurar os organizadores.',
+      });
+      return;
+    }
+
+    if (isAnyEnvPasswordSet() || isSystemConfigured()) {
+      res.status(403).json({
+        error: 'As credenciais dos organizadores já foram configuradas.',
+      });
+      return;
+    }
+
+    const body = (req.body ?? {}) as {
+      manoellaPassword?: unknown;
+      arthurPassword?: unknown;
+    };
+    const mPass =
+      typeof body.manoellaPassword === 'string' ? body.manoellaPassword.trim() : '';
+    const aPass =
+      typeof body.arthurPassword === 'string' ? body.arthurPassword.trim() : '';
+
+    if (mPass.length < 6 || aPass.length < 6) {
+      res.status(400).json({
+        error: 'Defina senhas com pelo menos 6 caracteres para ambos os organizadores.',
+      });
+      return;
+    }
+
+    const mSalt = crypto.randomBytes(16).toString('hex');
+    const aSalt = crypto.randomBytes(16).toString('hex');
+
+    const existing = readCredentialsFile();
+    writeCredentialsFile({
+      ...existing,
+      manoella: { salt: mSalt, hashHex: deriveScryptHex(mPass, mSalt) },
+      arthur: { salt: aSalt, hashHex: deriveScryptHex(aPass, aSalt) },
+    });
+
+    res.json({ ok: true });
+  });
+
+  app.post('/api/admin/login', (req: Request, res: Response) => {
+    if (!hasValidMasterToken(req)) {
+      res.status(401).json({
+        error: 'Acesso não autorizado.',
+      });
+      return;
+    }
+
+    if (!checkRateLimit(req)) {
+      res.status(429).json({
+        error: 'Muitas tentativas. Aguarde alguns minutos e tente novamente.',
+      });
+      return;
+    }
+
+    if (!isSystemConfigured()) {
+      res.status(409).json({
+        error: 'Credenciais ainda não configuradas neste servidor.',
+      });
+      return;
+    }
+
+    const body = (req.body ?? {}) as {
+      name?: unknown;
+      password?: unknown;
+    };
+    const rawName = typeof body.name === 'string' ? body.name : '';
+    const rawPassword = typeof body.password === 'string' ? body.password : '';
+
+    if (!rawName.trim() || !rawPassword) {
+      res.status(400).json({ error: 'Informe nome e senha.' });
+      return;
+    }
+
+    const norm = normalizeName(rawName);
+    const matchedOrg = ORGANIZERS.find((org) => org.normalizedName === norm);
+
+    if (!matchedOrg || !verifyOrganizerPassword(matchedOrg, rawPassword)) {
+      res.status(401).json({ error: 'Nome ou senha inválidos.' });
+      return;
+    }
+
+    const token = createSessionToken(matchedOrg);
+    res.json({
+      token,
+      organizerName: matchedOrg.displayName,
+    });
+  });
+
+  app.get('/api/admin/verify', (req: Request, res: Response) => {
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      res.status(401).json({ ok: false });
+      return;
+    }
+    res.json({ ok: true, organizerName: session.displayName });
+  });
+
+  app.post('/api/admin/logout', (req: Request, res: Response) => {
+    const token = extractBearerToken(req);
+    if (token) {
+      activeSessions.delete(hashToken(token));
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/admin/change-password', (req: Request, res: Response) => {
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'Sessão inválida ou expirada.' });
+      return;
+    }
+
+    const org = ORGANIZERS.find((o) => o.id === session.organizerId);
+    if (!org) {
+      res.status(403).json({ error: 'Organizador não autorizado.' });
+      return;
+    }
+
+    if (process.env[org.envVar]?.trim()) {
+      res.status(400).json({
+        error:
+          'Esta senha é gerenciada pelas variáveis de ambiente (Settings → Secrets). Altere-a diretamente por lá.',
+      });
+      return;
+    }
+
+    const body = (req.body ?? {}) as { newPassword?: unknown };
+    const nextPassword =
+      typeof body.newPassword === 'string' ? body.newPassword.trim() : '';
+
+    if (nextPassword.length < 6) {
+      res.status(400).json({
+        error: 'A nova senha deve ter no mínimo 6 caracteres.',
+      });
+      return;
+    }
+
+    const salt = crypto.randomBytes(16).toString('hex');
+    const existing = readCredentialsFile();
+    existing[org.id] = {
+      salt,
+      hashHex: deriveScryptHex(nextPassword, salt),
+    };
+    writeCredentialsFile(existing);
+
+    res.json({ ok: true });
+  });
+
+  // Public payment config (non-PII fee & official CNPJ receiving data)
+  app.get('/api/payment/config', (_req: Request, res: Response) => {
+    const cfg = getEffectivePaymentConfig();
+    res.json(toPublicPaymentConfig(cfg));
+  });
+
+  // Public site contact & regulation settings (synced across organizers & visitors)
+  app.get('/api/settings', (_req: Request, res: Response) => {
+    res.json({ ok: true, settings: readSiteSettingsFile() });
+  });
+
+  // Admin shared site settings update (both Manoella Mocelin and Arthur Staub have full edit access)
+  app.put(
+    '/api/admin/settings',
+    express.json({ limit: '4mb' }),
+    (req: Request, res: Response) => {
+      const session = getAuthenticatedSession(req);
+      if (!session) {
+        res.status(401).json({ error: 'Sessão inválida ou expirada.' });
+        return;
+      }
+
+      const body = (req.body ?? {}) as {
+        section?: unknown;
+        whatsappNumber?: unknown;
+        instagramHandle?: unknown;
+        contactEmail?: unknown;
+        locationVenue?: unknown;
+        regulationTitle?: unknown;
+        regulationSummary?: unknown;
+        regulationPdfUrl?: unknown;
+        regulationPdfName?: unknown;
+        regulationPdfDataUrl?: unknown;
+        regulationArticles?: unknown;
+        kickoffIsoDate?: unknown;
+      };
+
+      const current = readSiteSettingsFile();
+      const next: Partial<ServerSiteSettings> = { ...current };
+      const nowIso = new Date().toISOString();
+      const section = typeof body.section === 'string' ? body.section : 'all';
+
+      if (section === 'kickoff' || section === 'all') {
+        const rawKickoff =
+          typeof body.kickoffIsoDate === 'string'
+            ? body.kickoffIsoDate.trim().slice(0, 40)
+            : '';
+        if (rawKickoff && Number.isNaN(new Date(rawKickoff).getTime())) {
+          res.status(400).json({ error: 'Data e hora de abertura inválidas.' });
+          return;
+        }
+        next.kickoffIsoDate = rawKickoff;
+        next.kickoffUpdatedAt = nowIso;
+        next.kickoffUpdatedBy = session.displayName;
+      }
+
+      if (section === 'contact' || section === 'all') {
+        if (typeof body.whatsappNumber === 'string') {
+          next.whatsappNumber = body.whatsappNumber.trim().slice(0, 40);
+        }
+        if (typeof body.instagramHandle === 'string') {
+          next.instagramHandle = body.instagramHandle.trim().slice(0, 120);
+        }
+        if (typeof body.contactEmail === 'string') {
+          const email = body.contactEmail.trim().slice(0, 120);
+          if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+            res.status(400).json({ error: 'Informe um e-mail oficial válido.' });
+            return;
+          }
+          next.contactEmail = email;
+        }
+        if (typeof body.locationVenue === 'string') {
+          next.locationVenue = body.locationVenue.trim().slice(0, 160);
+        }
+        next.contactUpdatedAt = nowIso;
+        next.contactUpdatedBy = session.displayName;
+      }
+
+      if (section === 'regulation' || section === 'all') {
+        if (typeof body.regulationTitle === 'string') {
+          next.regulationTitle =
+            body.regulationTitle.trim().slice(0, 140) ||
+            'Regulamento Oficial Royal Cup POA';
+        }
+        if (typeof body.regulationSummary === 'string') {
+          next.regulationSummary = body.regulationSummary.trim().slice(0, 3000);
+        }
+        if (typeof body.regulationPdfUrl === 'string') {
+          const pdfUrl = body.regulationPdfUrl.trim().slice(0, 500);
+          if (pdfUrl && !isSafeHttpsUrl(pdfUrl)) {
+            res.status(400).json({
+              error: 'O link do PDF externo deve começar com https://',
+            });
+            return;
+          }
+          next.regulationPdfUrl = pdfUrl;
+          if (pdfUrl) {
+            next.regulationPdfDataUrl = '';
+            next.regulationPdfName = '';
+          }
+        }
+        if (typeof body.regulationPdfDataUrl === 'string') {
+          const dataUrl = body.regulationPdfDataUrl.trim();
+          if (!isSafePdfDataUrl(dataUrl)) {
+            res.status(400).json({
+              error: 'Envie apenas arquivos PDF válidos de até 2 MB.',
+            });
+            return;
+          }
+          next.regulationPdfDataUrl = dataUrl;
+          if (dataUrl) {
+            next.regulationPdfUrl = '';
+          }
+        }
+        if (typeof body.regulationPdfName === 'string') {
+          next.regulationPdfName = body.regulationPdfName.trim().slice(0, 120);
+        }
+        if (Array.isArray(body.regulationArticles)) {
+          const cleaned: ServerRegulationArticle[] = [];
+          for (const raw of body.regulationArticles.slice(0, 80)) {
+            if (!raw || typeof raw !== 'object') continue;
+            const art = raw as {
+              id?: unknown;
+              title?: unknown;
+              content?: unknown;
+            };
+            const title = typeof art.title === 'string' ? art.title.trim().slice(0, 160) : '';
+            const content =
+              typeof art.content === 'string' ? art.content.trim().slice(0, 3000) : '';
+            if (!title || !content) continue;
+            const id =
+              typeof art.id === 'string' && art.id.trim()
+                ? art.id.trim().slice(0, 64)
+                : `art_${crypto.randomBytes(4).toString('hex')}`;
+            cleaned.push({ id, title, content });
+          }
+          next.regulationArticles = cleaned;
+        }
+        next.regulationUpdatedAt = nowIso;
+        next.regulationUpdatedBy = session.displayName;
+      }
+
+      writeSiteSettingsFile(next);
+      res.json({ ok: true, settings: next });
+    },
+  );
+
+  // Rotates Pix BR Code every 5 minutes (300 seconds) with a fresh alphanumeric TxID
+  app.get('/api/payment/qrcode', (req: Request, res: Response) => {
+    const cfg = getEffectivePaymentConfig();
+    const pixConfigured = Boolean(cfg.cnpjKey && isValidCnpjServer(cfg.cnpjKey));
+    const ttlSeconds = 300;
+    const now = Date.now();
+    const forceRefresh = req.query.force === '1';
+    const bucket = Math.floor(now / (ttlSeconds * 1000));
+    const expiresAt = forceRefresh
+      ? now + ttlSeconds * 1000
+      : (bucket + 1) * ttlSeconds * 1000;
+    const remainingSeconds = forceRefresh
+      ? ttlSeconds
+      : Math.max(1, Math.ceil((expiresAt - now) / 1000));
+
+    if (!pixConfigured) {
+      res.json({
+        pixConfigured: false,
+        pixPayload: '',
+        amountCents: cfg.feeCents,
+        ttlSeconds,
+        remainingSeconds,
+        expiresAt: new Date(expiresAt).toISOString(),
+        txId: '',
+      });
+      return;
+    }
+
+    const rawRef =
+      typeof req.query.ref === 'string'
+        ? req.query.ref.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12)
+        : '';
+    const rotationTag = forceRefresh
+      ? crypto.randomBytes(3).toString('hex').toUpperCase()
+      : crypto
+          .createHmac('sha256', SESSION_SECRET)
+          .update(`${bucket}:${rawRef}:${cfg.feeCents}`)
+          .digest('hex')
+          .slice(0, 6)
+          .toUpperCase();
+    const txId = rawRef
+      ? `${rawRef}T${rotationTag}`.slice(0, 25)
+      : `RCPOA${rotationTag}`;
+
+    const pixPayload = buildPixBrCode({
+      cnpjKey: cfg.cnpjKey,
+      merchantName: cfg.merchantName,
+      merchantCity: cfg.merchantCity,
+      amountCents: cfg.feeCents,
+      txId,
+    });
+
+    res.json({
+      pixConfigured: true,
+      pixPayload,
+      amountCents: cfg.feeCents,
+      ttlSeconds,
+      remainingSeconds,
+      expiresAt: new Date(expiresAt).toISOString(),
+      txId,
+    });
+  });
+
+  // Admin payment CNPJ config (requires verified organizer session token)
+  app.get('/api/admin/payment-config', (req: Request, res: Response) => {
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'Sessão inválida ou expirada.' });
+      return;
+    }
+    const cfg = getEffectivePaymentConfig();
+    res.json({
+      ...toPublicPaymentConfig(cfg),
+      cnpjDigits: cfg.cnpjKey,
+      updatedAt: cfg.updatedAt,
+      updatedBy: cfg.updatedBy,
+    });
+  });
+
+  app.put('/api/admin/payment-config', (req: Request, res: Response) => {
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'Sessão inválida ou expirada.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as {
+      cnpjKey?: unknown;
+      merchantName?: unknown;
+      merchantCity?: unknown;
+      bankName?: unknown;
+      feeCents?: unknown;
+      debitCardEnabled?: unknown;
+      checkoutUrl?: unknown;
+    };
+
+    const rawCnpj = typeof body.cnpjKey === 'string' ? body.cnpjKey.trim() : '';
+    const cnpjDigits = onlyDigitsServer(rawCnpj);
+    if (rawCnpj && !isValidCnpjServer(cnpjDigits)) {
+      res.status(400).json({
+        error: 'CNPJ inválido. Confira os 14 dígitos informados.',
+      });
+      return;
+    }
+
+    const merchantName =
+      typeof body.merchantName === 'string'
+        ? body.merchantName.trim().slice(0, 80)
+        : '';
+    if (cnpjDigits && merchantName.length < 3) {
+      res.status(400).json({
+        error: 'Informe a Razão Social ou nome do titular da conta CNPJ.',
+      });
+      return;
+    }
+
+    const merchantCity =
+      typeof body.merchantCity === 'string' && body.merchantCity.trim()
+        ? body.merchantCity.trim().slice(0, 40)
+        : 'Porto Alegre';
+    const bankName =
+      typeof body.bankName === 'string' && body.bankName.trim()
+        ? body.bankName.trim().slice(0, 60)
+        : 'Nubank PJ';
+
+    const rawCheckout =
+      typeof body.checkoutUrl === 'string' ? body.checkoutUrl.trim() : '';
+    if (rawCheckout && !isSafeHttpsUrl(rawCheckout)) {
+      res.status(400).json({
+        error: 'O link de checkout externo deve começar com https://',
+      });
+      return;
+    }
+
+    const debitCardEnabled = Boolean(body.debitCardEnabled);
+    if (debitCardEnabled && !rawCheckout) {
+      res.status(400).json({
+        error:
+          'Informe a URL HTTPS do gateway compatível para habilitar cartão de débito.',
+      });
+      return;
+    }
+
+    const rawFee = Number(body.feeCents);
+    const feeCents =
+      Number.isInteger(rawFee) && rawFee >= 100 && rawFee <= 100000
+        ? rawFee
+        : DEFAULT_FEE_CENTS;
+
+    const nextConfig: ServerPaymentConfig = {
+      cnpjKey: cnpjDigits,
+      merchantName: merchantName || 'ROYAL CUP POA',
+      merchantCity,
+      bankName,
+      feeCents,
+      debitCardEnabled,
+      checkoutUrl: rawCheckout,
+      updatedAt: new Date().toISOString(),
+      updatedBy: session.displayName,
+    };
+
+    writePaymentConfigFile(nextConfig);
+    const effective = getEffectivePaymentConfig();
+    res.json({
+      ok: true,
+      config: {
+        ...toPublicPaymentConfig(effective),
+        debitCardEnabled: effective.debitCardEnabled,
+        cnpjDigits: effective.cnpjKey,
+        updatedAt: effective.updatedAt,
+        updatedBy: effective.updatedBy,
+      },
+    });
+  });
+
+  // Public privacy-safe athlete lookup for the permanent /pagamento route
+  // Never exposes phone, age, or other athletes; never returns a paymentToken.
+  app.post('/api/payments/lookup', (req: Request, res: Response) => {
+    if (!checkLookupRateLimit(req)) {
+      res.status(429).json({
+        error: 'Muitas consultas em sequência. Aguarde alguns minutos e tente novamente.',
+      });
+      return;
+    }
+
+    const body = (req.body ?? {}) as {
+      refCode?: unknown;
+      fullName?: unknown;
+      teamName?: unknown;
+    };
+
+    const rawRef =
+      typeof body.refCode === 'string'
+        ? body.refCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '')
+        : '';
+    const normFull =
+      typeof body.fullName === 'string' ? normalizeName(body.fullName) : '';
+    const normTeam =
+      typeof body.teamName === 'string' ? normalizeName(body.teamName) : '';
+
+    if (!rawRef && (!normFull || !normTeam)) {
+      res.status(400).json({
+        error: 'Informe o protocolo ou o nome completo e a equipe cadastrada.',
+      });
+      return;
+    }
+
+    const list = readRegistrationsFile().filter((r) => r.status !== 'declined');
+    const found = rawRef
+      ? list.find((r) => r.paymentRef.toUpperCase() === rawRef)
+      : list.find(
+          (r) =>
+            normalizeName(r.fullName) === normFull &&
+            normalizeName(r.teamName) === normTeam,
+        );
+
+    if (!found) {
+      res.status(404).json({
+        error:
+          'Inscrição não localizada. Confira os dados exatamente como informados no cadastro.',
+      });
+      return;
+    }
+
+    const cfg = getEffectivePaymentConfig();
+    const pixConfigured = Boolean(cfg.cnpjKey && isValidCnpjServer(cfg.cnpjKey));
+
+    res.json({
+      ok: true,
+      payment: {
+        registrationId: found.id,
+        refCode: found.paymentRef,
+        athleteName: found.fullName,
+        teamName: found.teamName,
+        jerseyNumber: found.jerseyNumber,
+        amountCents: found.paymentAmountCents,
+        paymentStatus: found.paymentStatus,
+        pixConfigured,
+        pixPayload: pixConfigured ? getStaticPixPayload(cfg) : '',
+        cnpjFormatted: pixConfigured ? formatCnpjServer(cfg.cnpjKey) : '',
+        merchantName: pixConfigured ? cfg.merchantName : '',
+        merchantCity: cfg.merchantCity,
+        bankName: cfg.bankName || 'Nubank PJ',
+        debitCardEnabled: Boolean(cfg.debitCardEnabled && cfg.checkoutUrl),
+        checkoutUrl: cfg.checkoutUrl,
+        createdAt: found.createdAt,
+      },
+    });
+  });
+
+  // Public athlete registration endpoint (sends directly to organizers' server inbox & opens payment)
+  app.post('/api/registrations', (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as {
+      fullName?: unknown;
+      age?: unknown;
+      phone?: unknown;
+      jerseyNumber?: unknown;
+      teamName?: unknown;
+      acceptedRegulation?: unknown;
+      acceptedPrivacy?: unknown;
+    };
+
+    const fullName = typeof body.fullName === 'string' ? body.fullName.trim() : '';
+    const age = Number(body.age);
+    const phoneRaw = typeof body.phone === 'string' ? body.phone.trim() : '';
+    const phoneDigits = onlyDigitsServer(phoneRaw);
+    const jerseyNumber = Number(body.jerseyNumber);
+    const teamName = typeof body.teamName === 'string' ? body.teamName.trim() : '';
+    const acceptedRegulation = Boolean(body.acceptedRegulation);
+    const acceptedPrivacy = Boolean(body.acceptedPrivacy);
+
+    if (!fullName || fullName.length < 5 || fullName.length > 100 || fullName.split(/\s+/).length < 2) {
+      res.status(400).json({ error: 'Informe seu nome completo (nome e sobrenome).' });
+      return;
+    }
+    if (!Number.isInteger(age) || age < 18 || age > 90) {
+      res.status(400).json({
+        error: 'A participação na Royal Cup POA é permitida apenas para maiores de 18 anos.',
+      });
+      return;
+    }
+    if (phoneDigits.length !== 11 || phoneDigits[2] !== '9') {
+      res.status(400).json({
+        error: 'Digite um celular válido com DDD no formato (51) 99999-9999.',
+      });
+      return;
+    }
+    if (!Number.isInteger(jerseyNumber) || jerseyNumber < 0 || jerseyNumber > 99) {
+      res.status(400).json({
+        error: 'O número da camiseta deve estar entre 0 e 99.',
+      });
+      return;
+    }
+    if (!teamName || teamName.length < 2 || teamName.length > 60) {
+      res.status(400).json({
+        error: 'Informe o nome da equipe que você irá representar.',
+      });
+      return;
+    }
+    if (!acceptedRegulation || !acceptedPrivacy) {
+      res.status(400).json({
+        error: 'É obrigatório aceitar o regulamento e a política de privacidade (LGPD).',
+      });
+      return;
+    }
+
+    const existing = readRegistrationsFile();
+    const active = existing.filter((item) => item.status !== 'declined');
+    const normTeam = normalizeName(teamName);
+    const normAthlete = normalizeName(fullName);
+
+    if (active.some((item) => onlyDigitsServer(item.phone) === phoneDigits)) {
+      res.status(409).json({
+        error: 'Já existe uma inscrição ativa vinculada a este número de celular.',
+      });
+      return;
+    }
+    if (
+      active.some(
+        (item) =>
+          normalizeName(item.fullName) === normAthlete &&
+          normalizeName(item.teamName) === normTeam,
+      )
+    ) {
+      res.status(409).json({
+        error: 'Este atleta já possui uma inscrição ativa nesta equipe.',
+      });
+      return;
+    }
+    if (
+      active.some(
+        (item) =>
+          normalizeName(item.teamName) === normTeam &&
+          item.jerseyNumber === jerseyNumber,
+      )
+    ) {
+      res.status(409).json({
+        error: `O número ${jerseyNumber} já está reservado por outro atleta na equipe "${teamName}".`,
+      });
+      return;
+    }
+
+    const paymentCfg = getEffectivePaymentConfig();
+    const regId = `reg_${crypto.randomBytes(4).toString('hex')}`;
+    const refCode = `RC${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+    const paymentToken = crypto.randomBytes(18).toString('base64url');
+    const createdAt = new Date().toISOString();
+
+    const entry: ServerAthleteRegistration = {
+      id: regId,
+      fullName,
+      age,
+      phone: phoneRaw,
+      jerseyNumber,
+      teamName,
+      teamId: `team_${normTeam.replace(/[^a-z0-9]/g, '_').slice(0, 24)}`,
+      status: 'pending',
+      acceptedRegulation,
+      acceptedPrivacy,
+      goals: 0,
+      createdAt,
+      paymentStatus: 'awaiting_payment',
+      paymentAmountCents: paymentCfg.feeCents,
+      paymentRef: refCode,
+      paymentTokenHash: hashToken(paymentToken),
+    };
+
+    writeRegistrationsFile([entry, ...existing]);
+
+    const pixConfigured = Boolean(
+      paymentCfg.cnpjKey && isValidCnpjServer(paymentCfg.cnpjKey),
+    );
+    const pixPayload = pixConfigured ? getStaticPixPayload(paymentCfg) : '';
+
+    res.status(201).json({
+      ok: true,
+      registration: {
+        id: entry.id,
+        teamName: entry.teamName,
+        jerseyNumber: entry.jerseyNumber,
+        status: entry.status,
+        paymentStatus: entry.paymentStatus,
+        paymentAmountCents: entry.paymentAmountCents,
+        paymentRef: entry.paymentRef,
+        createdAt: entry.createdAt,
+      },
+      payment: {
+        registrationId: entry.id,
+        paymentToken,
+        refCode,
+        amountCents: entry.paymentAmountCents,
+        paymentStatus: entry.paymentStatus,
+        pixConfigured,
+        pixPayload,
+        cnpjFormatted: pixConfigured ? formatCnpjServer(paymentCfg.cnpjKey) : '',
+        merchantName: pixConfigured ? paymentCfg.merchantName : '',
+        merchantCity: paymentCfg.merchantCity,
+        bankName: paymentCfg.bankName || 'Nubank PJ',
+        debitCardEnabled: Boolean(
+          paymentCfg.debitCardEnabled && paymentCfg.checkoutUrl,
+        ),
+        checkoutUrl: paymentCfg.checkoutUrl,
+      },
+    });
+  });
+
+  // Athlete notifies organizers that payment was made (NEVER marks as paid directly)
+  app.post('/api/payments/:id/notify', (req: Request, res: Response) => {
+    const id = req.params.id;
+    const body = (req.body ?? {}) as {
+      paymentToken?: unknown;
+      payerName?: unknown;
+      receiptRef?: unknown;
+      payerBank?: unknown;
+    };
+    const token =
+      typeof body.paymentToken === 'string' ? body.paymentToken.trim() : '';
+    if (!token || token.length < 10) {
+      res.status(401).json({ error: 'Token de pagamento inválido.' });
+      return;
+    }
+
+    const existing = readRegistrationsFile();
+    const index = existing.findIndex((item) => item.id === id);
+    if (index === -1) {
+      res.status(404).json({ error: 'Inscrição não encontrada.' });
+      return;
+    }
+
+    const current = existing[index];
+    if (
+      !current.paymentTokenHash ||
+      !timingSafeHexEqual(hashToken(token), current.paymentTokenHash)
+    ) {
+      res.status(401).json({ error: 'Não autorizado para atualizar este pagamento.' });
+      return;
+    }
+
+    if (current.paymentStatus === 'paid') {
+      res.json({ ok: true, paymentStatus: 'paid' });
+      return;
+    }
+
+    const payerName =
+      typeof body.payerName === 'string' ? body.payerName.trim().slice(0, 80) : '';
+    const receiptRef =
+      typeof body.receiptRef === 'string' ? body.receiptRef.trim().slice(0, 80) : '';
+    const payerBank =
+      typeof body.payerBank === 'string' ? body.payerBank.trim().slice(0, 60) : '';
+
+    if (payerName.length < 3) {
+      res.status(400).json({
+        error: 'Informe o nome do titular que efetuou o Pix.',
+      });
+      return;
+    }
+    if (!isValidPixKeyValueServer(receiptRef)) {
+      res.status(400).json({
+        error:
+          'Digite a chave Pix real utilizada (CPF, CNPJ, e-mail, celular com DDD ou chave aleatória UUID). Não escreva "chave selecionada".',
+      });
+      return;
+    }
+    if (payerBank.length < 2) {
+      res.status(400).json({
+        error: 'Informe através de qual banco o pagamento foi realizado.',
+      });
+      return;
+    }
+
+    existing[index] = {
+      ...current,
+      paymentStatus: 'under_review',
+      paymentPayerName: payerName,
+      paymentReceiptRef: receiptRef,
+      paymentPayerBank: payerBank,
+      paymentNotifiedAt: new Date().toISOString(),
+    };
+    writeRegistrationsFile(existing);
+
+    res.json({
+      ok: true,
+      paymentStatus: 'under_review',
+      paymentNotifiedAt: existing[index].paymentNotifiedAt,
+    });
+  });
+
+  // Live non-PII payment status check (polled by /pagamento while waiting)
+  app.get('/api/payments/:id/status', (req: Request, res: Response) => {
+    const id = req.params.id;
+    const refQuery =
+      typeof req.query.ref === 'string'
+        ? req.query.ref.trim().toUpperCase().replace(/[^A-Z0-9]/g, '')
+        : '';
+
+    const list = readRegistrationsFile();
+    const found = list.find(
+      (item) =>
+        item.id === id &&
+        (!refQuery || item.paymentRef.toUpperCase() === refQuery),
+    );
+    if (!found) {
+      res.status(404).json({ error: 'Inscrição não encontrada.' });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      paymentStatus: found.paymentStatus,
+      registrationStatus: found.status,
+      paymentConfirmedAt: found.paymentConfirmedAt || null,
+    });
+  });
+
+  // Real-time payment webhook for compatible bank/PSP gateways (Efí, Mercado Pago, Asaas, etc.)
+  // Disabled (503) until PAYMENT_WEBHOOK_SECRET is configured in Settings -> Secrets.
+  app.post('/api/payments/webhook', (req: Request, res: Response) => {
+    const secret = process.env.PAYMENT_WEBHOOK_SECRET?.trim() || '';
+    if (!secret) {
+      res.status(503).json({
+        error: 'Webhook bancário não configurado neste servidor.',
+      });
+      return;
+    }
+
+    const headerSecret = req.headers['x-webhook-secret'];
+    if (
+      typeof headerSecret !== 'string' ||
+      !timingSafeStringEqual(headerSecret.trim(), secret)
+    ) {
+      res.status(401).json({ error: 'Assinatura do webhook inválida.' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as {
+      refCode?: unknown;
+      registrationId?: unknown;
+      status?: unknown;
+    };
+    const isPaidEvent =
+      body.status === 'paid' ||
+      body.status === 'confirmed' ||
+      body.status === 'approved' ||
+      body.status === 'CONCLUIDA';
+    if (!isPaidEvent) {
+      res.json({ ok: true, ignored: true });
+      return;
+    }
+
+    const refCode =
+      typeof body.refCode === 'string'
+        ? body.refCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '')
+        : '';
+    const regId =
+      typeof body.registrationId === 'string' ? body.registrationId.trim() : '';
+
+    if (!refCode && !regId) {
+      res.status(400).json({ error: 'Informe refCode ou registrationId.' });
+      return;
+    }
+
+    const existing = readRegistrationsFile();
+    const index = existing.findIndex(
+      (item) =>
+        (regId && item.id === regId) ||
+        (refCode && item.paymentRef.toUpperCase() === refCode),
+    );
+    if (index === -1) {
+      res.status(404).json({ error: 'Inscrição não localizada.' });
+      return;
+    }
+
+    const current = existing[index];
+    existing[index] = {
+      ...current,
+      status: current.status === 'pending' ? 'approved' : current.status,
+      paymentStatus: 'paid',
+      paymentConfirmedAt: current.paymentConfirmedAt || new Date().toISOString(),
+      paymentConfirmedBy: current.paymentConfirmedBy || 'Confirmação automática (Banco/PSP)',
+    };
+    writeRegistrationsFile(existing);
+    res.json({ ok: true, paymentStatus: 'paid' });
+  });
+
+  // Organizer-only registrations list (requires verified Bearer token)
+  app.get('/api/admin/registrations', (req: Request, res: Response) => {
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'Sessão inválida ou expirada.' });
+      return;
+    }
+    res.json({
+      registrations: readRegistrationsFile().map(sanitizeRegistrationForAdmin),
+    });
+  });
+
+  app.put('/api/admin/registrations/:id', (req: Request, res: Response) => {
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'Sessão inválida ou expirada.' });
+      return;
+    }
+    const id = req.params.id;
+    const body = (req.body ?? {}) as Partial<ServerAthleteRegistration>;
+    const existing = readRegistrationsFile();
+    const index = existing.findIndex((item) => item.id === id);
+    if (index === -1) {
+      res.status(404).json({ error: 'Inscrição não encontrada.' });
+      return;
+    }
+    const current = existing[index];
+    const nextStatus =
+      body.status === 'pending' ||
+      body.status === 'approved' ||
+      body.status === 'declined'
+        ? body.status
+        : current.status;
+    const nextGoals =
+      typeof body.goals === 'number' && Number.isFinite(body.goals) && body.goals >= 0
+        ? Math.floor(body.goals)
+        : current.goals;
+    const nextPaymentStatus: PaymentStatusServer =
+      body.paymentStatus === 'awaiting_payment' ||
+      body.paymentStatus === 'under_review' ||
+      body.paymentStatus === 'paid'
+        ? body.paymentStatus
+        : current.paymentStatus;
+
+    const paymentConfirmedAt =
+      nextPaymentStatus === 'paid'
+        ? current.paymentConfirmedAt || new Date().toISOString()
+        : undefined;
+    const paymentConfirmedBy =
+      nextPaymentStatus === 'paid'
+        ? current.paymentConfirmedBy || session.displayName
+        : undefined;
+
+    const promotedStatus =
+      nextPaymentStatus === 'paid' &&
+      body.status === undefined &&
+      nextStatus === 'pending'
+        ? 'approved'
+        : nextStatus;
+
+    existing[index] = {
+      ...current,
+      status: promotedStatus,
+      goals: nextGoals,
+      paymentStatus: nextPaymentStatus,
+      paymentConfirmedAt,
+      paymentConfirmedBy,
+    };
+    writeRegistrationsFile(existing);
+    res.json({
+      ok: true,
+      registration: sanitizeRegistrationForAdmin(existing[index]),
+    });
+  });
+
+  app.delete('/api/admin/registrations/:id', (req: Request, res: Response) => {
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'Sessão inválida ou expirada.' });
+      return;
+    }
+    const id = req.params.id;
+    const existing = readRegistrationsFile();
+    const next = existing.filter((item) => item.id !== id);
+    writeRegistrationsFile(next);
+    res.json({ ok: true });
+  });
+
+  if (!isProduction) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Royal Cup POA server listening on http://localhost:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

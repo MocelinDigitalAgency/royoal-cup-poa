@@ -1,0 +1,194 @@
+@import "tailwindcss";
+
+@theme {
+  --color-ivory-50: #ffffff;
+  --color-ivory-100: #fbf9f2;
+  --color-ivory-200: #f4eedb;
+  --color-ivory-300: #e8dec0;
+
+  --color-obsidian-950: #0c0903;
+  --color-obsidian-900: #171206;
+  --color-obsidian-850: #241c0a;
+  --color-obsidian-800: #33280e;
+  --color-obsidian-750: #453614;
+  --color-obsidian-700: #59461a;
+
+  --color-gold-100: #f8e59d;
+  --color-gold-200: #eed06b;
+  --color-gold-300: #dfc053;
+  --color-gold-400: #caa02a;
+  --color-gold-500: #b3891c;
+  --color-gold-600: #916d12;
+  --color-gold-700: #70530c;
+  --color-gold-800: #523b08;
+  --color-gold-900: #382805;
+  --color-gold-950: #211703;
+
+  --font-display: "Cinzel", Georgia, serif;
+  --font-sans: "Manrope", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", monospace;
+}
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    background-color: #ffffff;
+    color: #171206;
+    font-family: var(--font-sans);
+    color-scheme: light;
+  }
+
+  body {
+    background-color: #ffffff;
+    color: #171206;
+    margin: 0;
+    min-height: 100vh;
+    overflow-x: clip;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  ::selection {
+    background-color: #eed06b;
+    color: #171206;
+  }
+
+  input,
+  select,
+  textarea {
+    color-scheme: light;
+  }
+
+  input:-webkit-autofill,
+  input:-webkit-autofill:hover,
+  input:-webkit-autofill:focus,
+  select:-webkit-autofill,
+  textarea:-webkit-autofill {
+    -webkit-text-fill-color: #171206;
+    -webkit-box-shadow: 0 0 0px 1000px #fbf9f2 inset;
+    transition: background-color 5000s ease-in-out 0s;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: 2px solid #916d12;
+    outline-offset: 2px;
+  }
+}
+
+.gold-gradient-text {
+  background: linear-gradient(135deg, #694c06 0%, #a47b14 45%, #c79a26 70%, #5c4205 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.gold-metallic-btn {
+  background: linear-gradient(135deg, #f0d473 0%, #cda22c 50%, #ae8318 100%);
+  color: #141005;
+  box-shadow: 0 8px 24px -8px rgba(145, 109, 18, 0.35);
+  transition: transform 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    filter 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.gold-metallic-btn:hover:not(:disabled) {
+  filter: brightness(1.05);
+  transform: translateY(-1px);
+  box-shadow: 0 12px 28px -8px rgba(145, 109, 18, 0.48);
+}
+
+.gold-metallic-btn:active:not(:disabled) {
+  transform: translateY(0);
+}
+
+.gold-outline-btn {
+  background-color: #ffffff;
+  color: #523b08;
+  border: 1px solid #b3891c;
+  transition: background-color 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    color 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    transform 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.gold-outline-btn:hover:not(:disabled) {
+  background-color: #fbf9f2;
+  border-color: #70530c;
+  color: #171206;
+  transform: translateY(-1px);
+}
+
+.royal-panel {
+  background-color: #ffffff;
+  border: 1px solid rgba(179, 137, 28, 0.32);
+  box-shadow: 0 10px 30px -16px rgba(82, 59, 8, 0.16);
+}
+
+.royal-divider {
+  height: 1px;
+  background: linear-gradient(90deg, transparent 0%, rgba(179, 137, 28, 0.42) 50%, transparent 100%);
+}
+
+@keyframes goldPulseGlow {
+  0%, 100% {
+    opacity: 0.5;
+  }
+  50% {
+    opacity: 0.85;
+  }
+}
+
+.animate-gold-ambient {
+  animation: goldPulseGlow 7s ease-in-out infinite;
+}
+
+@keyframes fadeSlideIn {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-fade-slide {
+  animation: fadeSlideIn 320ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: #fbf9f2;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #caa02a;
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #916d12;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .animate-gold-ambient,
+  .animate-fade-slide {
+    animation: none;
+  }
+  .gold-metallic-btn,
+  .gold-outline-btn {
+    transition: none;
+  }
+}

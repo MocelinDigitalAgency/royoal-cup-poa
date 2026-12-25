@@ -1,0 +1,177 @@
+export type TeamStatus = 'confirmed' | 'pending' | 'declined';
+export type RegistrationStatus = 'pending' | 'approved' | 'declined';
+export type PaymentStatus = 'awaiting_payment' | 'under_review' | 'paid';
+export type MatchStage = 'group' | 'quarterfinal' | 'semifinal' | 'third_place' | 'final';
+export type MatchStatus = 'scheduled' | 'finished' | 'postponed';
+
+export type AwardCategoryKey =
+  | 'champion'
+  | 'runner_up'
+  | 'top_scorer'
+  | 'best_goalkeeper'
+  | 'mvp';
+
+export interface PublicPaymentConfig {
+  feeCents: number;
+  pixConfigured: boolean;
+  pixPayload?: string;
+  envManaged: boolean;
+  cnpjFormatted: string;
+  cnpjDigits?: string;
+  merchantName: string;
+  merchantCity: string;
+  bankName: string;
+  debitCardEnabled: boolean;
+  checkoutUrl: string;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export interface PaymentCheckoutSession {
+  registrationId: string;
+  paymentToken?: string;
+  refCode: string;
+  amountCents: number;
+  athleteName: string;
+  teamName: string;
+  jerseyNumber: number;
+  paymentStatus: PaymentStatus;
+  pixConfigured: boolean;
+  pixPayload: string;
+  cnpjFormatted: string;
+  merchantName: string;
+  merchantCity: string;
+  bankName: string;
+  debitCardEnabled?: boolean;
+  checkoutUrl: string;
+  createdAt: string;
+}
+
+export interface TournamentSettings {
+  kickoffIsoDate: string; // empty string if not set yet by admin
+  registrationOpen: boolean;
+  editionLabel: string;
+  locationCity: string;
+  locationVenue: string;
+  whatsappNumber: string; // digits only e.g. 5551999999999
+  instagramHandle: string; // without @ or full URL
+  contactEmail: string;
+  regulationTitle: string;
+  regulationUpdatedAt: string;
+  regulationSummary: string;
+  regulationArticles: RegulationArticle[];
+  regulationPdfUrl: string;
+  regulationPdfName: string;
+  regulationPdfDataUrl: string;
+  contactUpdatedAt?: string;
+  contactUpdatedBy?: string;
+  regulationUpdatedBy?: string;
+  kickoffUpdatedAt?: string;
+  kickoffUpdatedBy?: string;
+}
+
+export interface RegulationArticle {
+  id: string;
+  title: string;
+  content: string;
+}
+
+export interface Team {
+  id: string;
+  name: string;
+  groupName: string;
+  status: TeamStatus;
+  emblemInitials: string;
+  crestImageUrl: string;
+  createdAt: string;
+}
+
+export interface AthleteRegistration {
+  id: string;
+  fullName: string;
+  age: number;
+  phone: string;
+  jerseyNumber: number;
+  teamName: string;
+  teamId: string;
+  status: RegistrationStatus;
+  acceptedRegulation: boolean;
+  acceptedPrivacy: boolean;
+  goals: number;
+  createdAt: string;
+  paymentStatus?: PaymentStatus;
+  paymentAmountCents?: number;
+  paymentRef?: string;
+  paymentPayerName?: string;
+  paymentReceiptRef?: string;
+  paymentPayerBank?: string;
+  paymentNotifiedAt?: string;
+  paymentConfirmedAt?: string;
+  paymentConfirmedBy?: string;
+}
+
+export interface Match {
+  id: string;
+  stage: MatchStage;
+  groupName: string;
+  roundLabel: string;
+  homeTeamId: string;
+  awayTeamId: string;
+  homeScore: number | null;
+  awayScore: number | null;
+  dateTime: string;
+  venue: string;
+  status: MatchStatus;
+  notes: string;
+}
+
+export interface AwardItem {
+  id: string;
+  categoryKey: AwardCategoryKey;
+  title: string;
+  prizeDescription: string;
+  recipientLabel: string;
+  updatedAt: string;
+}
+
+export interface OfficialNotice {
+  id: string;
+  title: string;
+  body: string;
+  publishedAt: string;
+  pinned: boolean;
+}
+
+export interface RoyalCupDatabase {
+  version: number;
+  settings: TournamentSettings;
+  teams: Team[];
+  registrations: AthleteRegistration[];
+  matches: Match[];
+  awards: AwardItem[];
+  notices: OfficialNotice[];
+}
+
+export interface StandingRow {
+  teamId: string;
+  teamName: string;
+  groupName: string;
+  emblemInitials: string;
+  crestImageUrl: string;
+  played: number;
+  won: number;
+  drawn: number;
+  lost: number;
+  goalsFor: number;
+  goalsAgainst: number;
+  goalDiff: number;
+  points: number;
+}
+
+export interface ScorerRow {
+  athleteId: string;
+  fullName: string;
+  teamName: string;
+  jerseyNumber: number;
+  goals: number;
+}

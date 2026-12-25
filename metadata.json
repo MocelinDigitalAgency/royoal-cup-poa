@@ -1,0 +1,6 @@
+{
+  "name": "Royal Cup POA",
+  "description": "Campeonato oficial de Futebol 7 em Porto Alegre, RS. Inscrições de atletas, equipes confirmadas, tabela de classificação, jogos, artilharia, premiações e regulamento.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

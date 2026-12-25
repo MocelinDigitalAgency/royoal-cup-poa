@@ -1,0 +1,12 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+.royal-cup-admin-creds.json
+.royal-cup-registrations.json
+.royal-cup-payment-config.json
+.royal-cup-settings.json
