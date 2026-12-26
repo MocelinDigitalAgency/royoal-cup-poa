@@ -74,6 +74,7 @@ export function PaymentPage({
   const [qrError, setQrError] = useState(false);
   const [qrImgFailed, setQrImgFailed] = useState(false);
   const [qrPngVersion, setQrPngVersion] = useState(0);
+  const [qrUnconfiguredConfirmed, setQrUnconfiguredConfirmed] = useState(false);
 
   const [copied, setCopied] = useState<'pix' | 'cnpj' | null>(null);
   const [payerName, setPayerName] = useState('');
@@ -207,6 +208,7 @@ export function PaymentPage({
             merchantCity: data.merchantCity,
             bankName: data.bankName,
           });
+          setQrUnconfiguredConfirmed(false);
           setQrImgFailed(false);
           setQrPngVersion((v) => v + 1);
         } else if (data.pixConfigured === false) {
@@ -217,6 +219,7 @@ export function PaymentPage({
             qrDataUrl: '',
             txId: '',
           });
+          setQrUnconfiguredConfirmed(true);
         }
         setSecondsLeft(
           showNotice
@@ -808,7 +811,7 @@ export function PaymentPage({
                     <div className="shrink-0 rounded-xl border-2 border-gold-400 bg-white p-3 shadow-sm">
                       {activeQrSvg ? (
                         <svg
-                          viewBox={`-2 -2 ${activeQrSvg.size + 4} ${activeQrSvg.size + 4}`}
+                          viewBox={`0 0 ${activeQrSvg.size + 6} ${activeQrSvg.size + 6}`}
                           width={192}
                           height={192}
                           role="img"
@@ -817,13 +820,15 @@ export function PaymentPage({
                           shapeRendering="crispEdges"
                         >
                           <rect
-                            x={-2}
-                            y={-2}
-                            width={activeQrSvg.size + 4}
-                            height={activeQrSvg.size + 4}
+                            x={0}
+                            y={0}
+                            width={activeQrSvg.size + 6}
+                            height={activeQrSvg.size + 6}
                             fill="#FFFFFF"
                           />
-                          <path d={activeQrSvg.path} fill="#171206" />
+                          <g transform="translate(3, 3)">
+                            <path d={activeQrSvg.path} fill="#171206" />
+                          </g>
                         </svg>
                       ) : activeQrDataUrl && !qrImgFailed ? (
                         <img
@@ -958,12 +963,47 @@ export function PaymentPage({
                     </div>
                   </div>
                 </>
+              ) : qrError && !qrUnconfiguredConfirmed ? (
+                <div className="rounded-xl border border-gold-400/70 bg-ivory-100/80 p-5 text-sm leading-relaxed text-obsidian-800 space-y-3">
+                  <p className="font-bold text-obsidian-950">
+                    Não foi possível carregar o QR Code do Pix agora
+                  </p>
+                  <p>
+                    Houve uma falha ao consultar o servidor de pagamento. Clique
+                    abaixo para tentar carregar novamente o QR Code e o código
+                    Pix Copia e Cola de{' '}
+                    <strong className="font-mono text-obsidian-950">
+                      {formatBRL(amountCents)}
+                    </strong>
+                    .
+                  </p>
+                  <button
+                    type="button"
+                    disabled={refreshingQr}
+                    onClick={() => void fetchFreshQrCode(true)}
+                    className="gold-metallic-btn inline-flex cursor-pointer items-center gap-2 rounded-md px-4 py-2 text-xs font-bold disabled:opacity-60"
+                  >
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${refreshingQr ? 'animate-spin' : ''}`}
+                      aria-hidden="true"
+                    />
+                    <span>Tentar novamente</span>
+                  </button>
+                </div>
+              ) : !qrUnconfiguredConfirmed && refreshingQr ? (
+                <div className="flex items-center gap-3 rounded-xl border border-gold-400/70 bg-ivory-100/80 p-5 text-sm font-medium text-obsidian-800">
+                  <RefreshCw
+                    className="h-4 w-4 animate-spin text-gold-700"
+                    aria-hidden="true"
+                  />
+                  <span>Carregando QR Code do Pix...</span>
+                </div>
               ) : (
-                <div className="rounded-xl border border-gold-400/70 bg-ivory-100/80 p-5 text-sm leading-relaxed text-obsidian-800">
+                <div className="rounded-xl border border-gold-400/70 bg-ivory-100/80 p-5 text-sm leading-relaxed text-obsidian-800 space-y-3">
                   <p className="font-bold text-obsidian-950">
                     Chave Pix CNPJ aguardando cadastro pela organização
                   </p>
-                  <p className="mt-2">
+                  <p>
                     Assim que a organização informar o CNPJ oficial vinculado à
                     conta PJ do{' '}
                     <strong className="text-obsidian-950">{bankName}</strong> no
@@ -974,6 +1014,18 @@ export function PaymentPage({
                     </strong>{' '}
                     serão exibidos automaticamente nesta página.
                   </p>
+                  <button
+                    type="button"
+                    disabled={refreshingQr}
+                    onClick={() => void fetchFreshQrCode(true)}
+                    className="gold-outline-btn inline-flex cursor-pointer items-center gap-2 rounded-md px-4 py-2 text-xs font-bold disabled:opacity-60"
+                  >
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${refreshingQr ? 'animate-spin' : ''}`}
+                      aria-hidden="true"
+                    />
+                    <span>Verificar novamente</span>
+                  </button>
                 </div>
               )}
 
