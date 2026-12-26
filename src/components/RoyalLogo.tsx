@@ -35,15 +35,14 @@ export function RoyalLogo({
               }
             : undefined
         }
-        className={`${SIZE_CLASSES[size]} relative shrink-0 overflow-hidden rounded-full border-2 border-gold-400 bg-obsidian-950 shadow-sm`}
+        className={`${SIZE_CLASSES[size]} relative shrink-0 overflow-hidden rounded-full border-2 border-gold-400 bg-black shadow-sm`}
       >
         {!imgFailed ? (
           <img
             src={ASSETS.crestRoyalEmblem}
-            alt="Escudo oficial Royal Cup POA"
-            referrerPolicy="no-referrer"
+            alt="Logo oficial Royal Cup POA"
             onError={() => setImgFailed(true)}
-            className="h-full w-full object-cover scale-110"
+            className="h-full w-full object-contain p-[3%]"
           />
         ) : (
           <div className="flex h-full w-full items-center justify-center bg-obsidian-900">
