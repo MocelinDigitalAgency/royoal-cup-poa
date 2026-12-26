@@ -24,6 +24,8 @@ import {
   formatBRL,
   isValidPixKeyValue,
   PAYMENT_STATUS_LABEL,
+  PUBLIC_PIX_DEFAULTS,
+  validatePixBrCode,
 } from '../lib/payment';
 import { isSafeHttpUrl } from '../lib/validation';
 import { RoyalLogo } from './RoyalLogo';
@@ -56,8 +58,9 @@ export function PaymentPage({
   onBackToSite,
   onGoToRegistration,
 }: PaymentPageProps) {
-  const [rotatedMeta, setRotatedMeta] = useState<{
+  const [serverQrMeta, setServerQrMeta] = useState<{
     pixConfigured: boolean;
+    pixMode: 'static' | 'dynamic';
     pixPayload: string;
     qrSvg: QrSvgData | null;
     qrDataUrl: string;
@@ -74,7 +77,6 @@ export function PaymentPage({
   const [qrError, setQrError] = useState(false);
   const [qrImgFailed, setQrImgFailed] = useState(false);
   const [qrPngVersion, setQrPngVersion] = useState(0);
-  const [qrUnconfiguredConfirmed, setQrUnconfiguredConfirmed] = useState(false);
 
   const [copied, setCopied] = useState<'pix' | 'cnpj' | null>(null);
   const [payerName, setPayerName] = useState('');
@@ -91,28 +93,60 @@ export function PaymentPage({
 
   const amountCents =
     session?.amountCents ??
-    rotatedMeta?.amountCents ??
+    serverQrMeta?.amountCents ??
     publicConfig?.feeCents ??
-    4000;
-  // Keep payload, SVG path, and PNG fallback strictly tied to the same source
-  const activeSource = rotatedMeta?.pixPayload
-    ? {
-        pixPayload: rotatedMeta.pixPayload,
-        qrSvg: rotatedMeta.qrSvg ?? null,
-        qrDataUrl: rotatedMeta.qrDataUrl || '',
-      }
-    : session?.pixPayload
+    PUBLIC_PIX_DEFAULTS.feeCents;
+  // Prefer valid server-supplied config (supports admin updates), otherwise fall back to
+  // committed public static Pix config so GitHub Pages & incognito tabs always render immediately.
+  const activeSource =
+    serverQrMeta?.pixConfigured &&
+    serverQrMeta.pixPayload &&
+    validatePixBrCode(serverQrMeta.pixPayload)
       ? {
-          pixPayload: session.pixPayload,
-          qrSvg: session.qrSvg ?? null,
-          qrDataUrl: session.qrDataUrl || '',
+          pixPayload: serverQrMeta.pixPayload,
+          qrSvg: serverQrMeta.qrSvg ?? null,
+          qrDataUrl: serverQrMeta.qrDataUrl || '',
+          pixMode: serverQrMeta.pixMode,
+          txId: serverQrMeta.txId || '',
         }
-      : {
-          pixPayload: publicConfig?.pixPayload || '',
-          qrSvg: publicConfig?.qrSvg ?? null,
-          qrDataUrl: publicConfig?.qrDataUrl || '',
-        };
+      : session?.pixConfigured &&
+          session.pixPayload &&
+          validatePixBrCode(session.pixPayload)
+        ? {
+            pixPayload: session.pixPayload,
+            qrSvg: session.qrSvg ?? null,
+            qrDataUrl: session.qrDataUrl || '',
+            pixMode: session.pixMode || 'static',
+            txId: session.refCode || '',
+          }
+        : publicConfig?.pixConfigured &&
+            publicConfig.pixPayload &&
+            validatePixBrCode(publicConfig.pixPayload)
+          ? {
+              pixPayload: publicConfig.pixPayload,
+              qrSvg: publicConfig.qrSvg ?? null,
+              qrDataUrl: publicConfig.qrDataUrl || '',
+              pixMode: publicConfig.pixMode || 'static',
+              txId: PUBLIC_PIX_DEFAULTS.txId,
+            }
+          : validatePixBrCode(PUBLIC_PIX_DEFAULTS.pixPayload)
+            ? {
+                pixPayload: PUBLIC_PIX_DEFAULTS.pixPayload,
+                qrSvg: PUBLIC_PIX_DEFAULTS.qrSvg,
+                qrDataUrl: '',
+                pixMode: PUBLIC_PIX_DEFAULTS.pixMode,
+                txId: PUBLIC_PIX_DEFAULTS.txId,
+              }
+            : {
+                pixPayload: '',
+                qrSvg: null,
+                qrDataUrl: '',
+                pixMode: 'static' as const,
+                txId: '',
+              };
   const pixPayload = activeSource.pixPayload;
+  const pixMode: 'static' | 'dynamic' = activeSource.pixMode;
+  const isDynamicPix = pixMode === 'dynamic';
   const activeQrSvg =
     activeSource.qrSvg &&
     activeSource.qrSvg.size > 0 &&
@@ -120,13 +154,8 @@ export function PaymentPage({
       ? activeSource.qrSvg
       : null;
   const activeQrDataUrl = activeSource.qrDataUrl;
-  const rotatedTxId = rotatedMeta?.txId || '';
-  const pixConfigured = Boolean(
-    (rotatedMeta?.pixConfigured ||
-      session?.pixConfigured ||
-      publicConfig?.pixConfigured) &&
-      pixPayload,
-  );
+  const dynamicTxId = isDynamicPix ? activeSource.txId : '';
+  const pixConfigured = Boolean(pixPayload);
   const qrPngUrl = (() => {
     const params = new URLSearchParams();
     if (session?.refCode) params.set('ref', session.refCode);
@@ -136,24 +165,24 @@ export function PaymentPage({
   })();
   const cnpjFormatted =
     session?.cnpjFormatted ||
-    rotatedMeta?.cnpjFormatted ||
+    serverQrMeta?.cnpjFormatted ||
     publicConfig?.cnpjFormatted ||
-    '';
+    PUBLIC_PIX_DEFAULTS.cnpjFormatted;
   const merchantName =
     session?.merchantName ||
-    rotatedMeta?.merchantName ||
+    serverQrMeta?.merchantName ||
     publicConfig?.merchantName ||
-    'Royal Cup POA';
+    PUBLIC_PIX_DEFAULTS.merchantName;
   const bankName =
     session?.bankName ||
-    rotatedMeta?.bankName ||
+    serverQrMeta?.bankName ||
     publicConfig?.bankName ||
-    'Nubank PJ';
+    PUBLIC_PIX_DEFAULTS.bankName;
   const merchantCity =
     session?.merchantCity ||
-    rotatedMeta?.merchantCity ||
+    serverQrMeta?.merchantCity ||
     publicConfig?.merchantCity ||
-    'Porto Alegre';
+    PUBLIC_PIX_DEFAULTS.merchantCity;
   const checkoutUrl = session?.checkoutUrl || publicConfig?.checkoutUrl || '';
   const safeCheckoutUrl = isSafeHttpUrl(checkoutUrl) ? checkoutUrl : '';
   const debitCardEnabled = Boolean(
@@ -163,7 +192,7 @@ export function PaymentPage({
   const paymentStatus: PaymentStatus =
     session?.paymentStatus ?? 'awaiting_payment';
 
-  const fetchFreshQrCode = useCallback(
+  const fetchLatestQrCode = useCallback(
     async (showNotice = false) => {
       setRefreshingQr(true);
       setQrError(false);
@@ -177,11 +206,19 @@ export function PaymentPage({
           { cache: 'no-store' },
         );
         if (!res.ok) {
-          setQrError(true);
+          if (!validatePixBrCode(PUBLIC_PIX_DEFAULTS.pixPayload)) {
+            setQrError(true);
+          }
+          return;
+        }
+        const contentType = res.headers.get('content-type') || '';
+        if (!contentType.includes('application/json')) {
+          // Static hosting (e.g. GitHub Pages) returns HTML for unknown routes; keep static public Pix config.
           return;
         }
         const data = (await res.json()) as {
           pixConfigured?: boolean;
+          pixMode?: 'static' | 'dynamic';
           pixPayload?: string;
           qrSvg?: QrSvgData | null;
           qrDataUrl?: string;
@@ -193,9 +230,15 @@ export function PaymentPage({
           remainingSeconds?: number;
           txId?: string;
         };
-        if (data.pixConfigured && data.pixPayload) {
-          setRotatedMeta({
+        if (
+          data.pixConfigured &&
+          data.pixPayload &&
+          validatePixBrCode(data.pixPayload)
+        ) {
+          const nextMode = data.pixMode === 'dynamic' ? 'dynamic' : 'static';
+          setServerQrMeta({
             pixConfigured: true,
+            pixMode: nextMode,
             pixPayload: data.pixPayload,
             qrSvg: data.qrSvg ?? null,
             qrDataUrl: data.qrDataUrl || '',
@@ -206,36 +249,31 @@ export function PaymentPage({
             merchantCity: data.merchantCity,
             bankName: data.bankName,
           });
-          setQrUnconfiguredConfirmed(false);
           setQrImgFailed(false);
           setQrPngVersion((v) => v + 1);
-        } else if (data.pixConfigured === false) {
-          setRotatedMeta({
-            pixConfigured: false,
-            pixPayload: '',
-            qrSvg: null,
-            qrDataUrl: '',
-            txId: '',
-          });
-          setQrUnconfiguredConfirmed(true);
-        }
-        setSecondsLeft(
-          showNotice
-            ? QR_REFRESH_SECONDS
-            : typeof data.remainingSeconds === 'number' &&
-                data.remainingSeconds > 0
-              ? data.remainingSeconds
-              : QR_REFRESH_SECONDS,
-        );
-        if (showNotice) {
-          setQrUpdatedMsg('Novo QR Code gerado! Contagem reiniciada para 05:00.');
-          window.setTimeout(() => {
-            setQrUpdatedMsg('');
-          }, 3000);
+          if (nextMode === 'dynamic') {
+            setSecondsLeft(
+              showNotice
+                ? QR_REFRESH_SECONDS
+                : typeof data.remainingSeconds === 'number' &&
+                    data.remainingSeconds > 0
+                  ? data.remainingSeconds
+                  : QR_REFRESH_SECONDS,
+            );
+            if (showNotice) {
+              setQrUpdatedMsg(
+                'Novo QR Code gerado! Contagem reiniciada para 05:00.',
+              );
+              window.setTimeout(() => {
+                setQrUpdatedMsg('');
+              }, 3000);
+            }
+          }
         }
       } catch {
-        setQrError(true);
-        setSecondsLeft(QR_REFRESH_SECONDS);
+        if (!validatePixBrCode(PUBLIC_PIX_DEFAULTS.pixPayload)) {
+          setQrError(true);
+        }
       } finally {
         setRefreshingQr(false);
       }
@@ -243,20 +281,22 @@ export function PaymentPage({
     [session?.refCode],
   );
 
-  // Fetch a fresh rotating QR code whenever /pagamento opens or athlete changes
+  // Sync latest Pix configuration from backend when available (admin overrides / dynamic PSP)
   useEffect(() => {
     if (!open || paymentStatus === 'paid') return;
-    void fetchFreshQrCode(false);
-  }, [open, paymentStatus, fetchFreshQrCode]);
+    void fetchLatestQrCode(false);
+  }, [open, paymentStatus, fetchLatestQrCode]);
 
-  // Countdown every second and auto-refresh every 5 minutes
+  // Countdown only runs when a real dynamic bank PSP integration is active
   useEffect(() => {
-    if (!open || !pixConfigured || paymentStatus === 'paid') return;
+    if (!open || !pixConfigured || !isDynamicPix || paymentStatus === 'paid') {
+      return;
+    }
 
     const timer = window.setInterval(() => {
       setSecondsLeft((prev) => {
         if (prev <= 1) {
-          void fetchFreshQrCode(true);
+          void fetchLatestQrCode(true);
           return QR_REFRESH_SECONDS;
         }
         return prev - 1;
@@ -264,7 +304,7 @@ export function PaymentPage({
     }, 1000);
 
     return () => window.clearInterval(timer);
-  }, [open, pixConfigured, paymentStatus, fetchFreshQrCode]);
+  }, [open, pixConfigured, isDynamicPix, paymentStatus, fetchLatestQrCode]);
 
   // Reset image fallback error flag whenever QR payload updates
   useEffect(() => {
@@ -695,37 +735,53 @@ export function PaymentPage({
                   </h3>
                 </div>
                 <span className="font-mono text-[11px] font-bold tracking-[0.06em] text-gold-700 uppercase">
-                  Renova a cada 5 min
+                  {isDynamicPix ? 'Renova a cada 5 min' : 'Pix estático oficial'}
                 </span>
               </div>
 
               {pixConfigured ? (
                 <>
-                  {/* 5-minute auto-refresh security bar */}
-                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-gold-400/75 bg-ivory-100/90 px-4 py-2.5 text-xs">
-                    <div className="flex items-center gap-2 text-obsidian-900">
-                      <RefreshCw
-                        className={`h-3.5 w-3.5 text-gold-700 ${refreshingQr ? 'animate-spin' : ''}`}
+                  {isDynamicPix ? (
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-gold-400/75 bg-ivory-100/90 px-4 py-2.5 text-xs">
+                      <div className="flex items-center gap-2 text-obsidian-900">
+                        <RefreshCw
+                          className={`h-3.5 w-3.5 text-gold-700 ${refreshingQr ? 'animate-spin' : ''}`}
+                          aria-hidden="true"
+                        />
+                        <span>
+                          Por segurança, este QR Code atualiza em{' '}
+                          <strong className="font-mono font-bold tabular-nums text-obsidian-950">
+                            {formatCountdown(secondsLeft)}
+                          </strong>
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={refreshingQr}
+                        onClick={() => void fetchLatestQrCode(true)}
+                        className="cursor-pointer font-bold text-gold-800 underline decoration-gold-400 underline-offset-4 hover:text-obsidian-950 disabled:opacity-60"
+                      >
+                        Atualizar agora
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-2.5 rounded-lg border border-gold-400/75 bg-ivory-100/90 px-4 py-2.5 text-xs text-obsidian-900">
+                      <ShieldCheck
+                        className="h-3.5 w-3.5 shrink-0 text-gold-700"
                         aria-hidden="true"
                       />
                       <span>
-                        Por segurança, este QR Code atualiza em{' '}
-                        <strong className="font-mono font-bold tabular-nums text-obsidian-950">
-                          {formatCountdown(secondsLeft)}
-                        </strong>
+                        QR Code estático oficial da conta{' '}
+                        <strong className="font-bold text-obsidian-950">
+                          {bankName}
+                        </strong>{' '}
+                        (sem expiração automática). Confirmação manual pela
+                        organização.
                       </span>
                     </div>
-                    <button
-                      type="button"
-                      disabled={refreshingQr}
-                      onClick={() => void fetchFreshQrCode(true)}
-                      className="cursor-pointer font-bold text-gold-800 underline decoration-gold-400 underline-offset-4 hover:text-obsidian-950 disabled:opacity-60"
-                    >
-                      Atualizar agora
-                    </button>
-                  </div>
+                  )}
 
-                  {qrUpdatedMsg && (
+                  {isDynamicPix && qrUpdatedMsg && (
                     <p
                       role="status"
                       className="text-xs font-semibold text-gold-800"
@@ -778,7 +834,7 @@ export function PaymentPage({
                             type="button"
                             onClick={() => {
                               setQrImgFailed(false);
-                              void fetchFreshQrCode(true);
+                              void fetchLatestQrCode(true);
                             }}
                             className="cursor-pointer font-bold text-gold-800 underline decoration-gold-400 underline-offset-4 hover:text-obsidian-950"
                           >
@@ -835,9 +891,9 @@ export function PaymentPage({
                           <strong className="text-obsidian-950">{bankName}</strong>{' '}
                           · {merchantCity}
                         </p>
-                        {rotatedTxId && (
+                        {dynamicTxId && (
                           <p className="font-mono text-[10px] text-gold-700">
-                            Código da janela atual: {rotatedTxId}
+                            Código da janela atual: {dynamicTxId}
                           </p>
                         )}
                       </div>
@@ -890,7 +946,7 @@ export function PaymentPage({
                     </div>
                   </div>
                 </>
-              ) : qrError && !qrUnconfiguredConfirmed ? (
+              ) : qrError ? (
                 <div className="rounded-xl border border-gold-400/70 bg-ivory-100/80 p-5 text-sm leading-relaxed text-obsidian-800 space-y-3">
                   <p className="font-bold text-obsidian-950">
                     Não foi possível carregar o QR Code do Pix agora
@@ -907,7 +963,7 @@ export function PaymentPage({
                   <button
                     type="button"
                     disabled={refreshingQr}
-                    onClick={() => void fetchFreshQrCode(true)}
+                    onClick={() => void fetchLatestQrCode(true)}
                     className="gold-metallic-btn inline-flex cursor-pointer items-center gap-2 rounded-md px-4 py-2 text-xs font-bold disabled:opacity-60"
                   >
                     <RefreshCw
@@ -916,14 +972,6 @@ export function PaymentPage({
                     />
                     <span>Tentar novamente</span>
                   </button>
-                </div>
-              ) : !qrUnconfiguredConfirmed && refreshingQr ? (
-                <div className="flex items-center gap-3 rounded-xl border border-gold-400/70 bg-ivory-100/80 p-5 text-sm font-medium text-obsidian-800">
-                  <RefreshCw
-                    className="h-4 w-4 animate-spin text-gold-700"
-                    aria-hidden="true"
-                  />
-                  <span>Carregando QR Code do Pix...</span>
                 </div>
               ) : (
                 <div className="rounded-xl border border-gold-400/70 bg-ivory-100/80 p-5 text-sm leading-relaxed text-obsidian-800 space-y-3">
@@ -934,8 +982,8 @@ export function PaymentPage({
                     Assim que a organização informar o CNPJ oficial vinculado à
                     conta PJ do{' '}
                     <strong className="text-obsidian-950">{bankName}</strong> no
-                    painel administrativo, o QR Code (atualizado a cada 5
-                    minutos) e o código Pix Copia e Cola de{' '}
+                    painel administrativo, o QR Code e o código Pix Copia e Cola
+                    de{' '}
                     <strong className="font-mono text-obsidian-950">
                       {formatBRL(amountCents)}
                     </strong>{' '}
@@ -944,7 +992,7 @@ export function PaymentPage({
                   <button
                     type="button"
                     disabled={refreshingQr}
-                    onClick={() => void fetchFreshQrCode(true)}
+                    onClick={() => void fetchLatestQrCode(true)}
                     className="gold-outline-btn inline-flex cursor-pointer items-center gap-2 rounded-md px-4 py-2 text-xs font-bold disabled:opacity-60"
                   >
                     <RefreshCw
@@ -1159,8 +1207,7 @@ export function PaymentPage({
                       <strong className="font-mono text-obsidian-950">
                         {formatBRL(amountCents)}
                       </strong>{' '}
-                      usando o QR Code (que atualiza a cada 5 minutos) ou Copia
-                      e Cola acima.
+                      usando o QR Code ou Pix Copia e Cola acima.
                     </li>
                     <li>
                       O valor entra diretamente na conta PJ do{' '}

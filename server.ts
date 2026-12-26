@@ -69,6 +69,12 @@ const PAYMENT_CONFIG_STORE_PATH = path.resolve(
   __dirname,
   '.royal-cup-payment-config.json',
 );
+const PUBLIC_PIX_CONFIG_PATH = path.resolve(
+  __dirname,
+  'src',
+  'config',
+  'publicPixConfig.json',
+);
 const SETTINGS_STORE_PATH = path.resolve(
   __dirname,
   '.royal-cup-settings.json',
@@ -325,15 +331,32 @@ function isPaymentEnvManaged(): boolean {
   return Boolean(process.env.PIX_CNPJ_KEY?.trim());
 }
 
+function readPublicPixDefaults(): Partial<ServerPaymentConfig> {
+  try {
+    if (!fs.existsSync(PUBLIC_PIX_CONFIG_PATH)) return {};
+    const raw = fs.readFileSync(PUBLIC_PIX_CONFIG_PATH, 'utf8');
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === 'object'
+      ? (parsed as Partial<ServerPaymentConfig>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
 function getEffectivePaymentConfig(): ServerPaymentConfig {
   const fileCfg = readPaymentConfigFile();
+  const publicDefaults = readPublicPixDefaults();
   const envCnpj = onlyDigitsServer(process.env.PIX_CNPJ_KEY?.trim() || '');
+  const defaultCnpj = onlyDigitsServer(publicDefaults.cnpjKey || '');
   const cnpjKey =
     envCnpj && isValidCnpjServer(envCnpj)
       ? envCnpj
       : fileCfg.cnpjKey && isValidCnpjServer(fileCfg.cnpjKey)
         ? onlyDigitsServer(fileCfg.cnpjKey)
-        : '';
+        : defaultCnpj && isValidCnpjServer(defaultCnpj)
+          ? defaultCnpj
+          : '';
 
   const rawEnvCheckout = process.env.PAYMENT_GATEWAY_URL?.trim() || '';
   const checkoutUrl = isSafeHttpsUrl(rawEnvCheckout)
@@ -348,23 +371,31 @@ function getEffectivePaymentConfig(): ServerPaymentConfig {
     fileCfg.feeCents >= 100 &&
     fileCfg.feeCents <= 100000
       ? fileCfg.feeCents
-      : DEFAULT_FEE_CENTS;
+      : typeof publicDefaults.feeCents === 'number' &&
+          Number.isInteger(publicDefaults.feeCents) &&
+          publicDefaults.feeCents >= 100 &&
+          publicDefaults.feeCents <= 100000
+        ? publicDefaults.feeCents
+        : DEFAULT_FEE_CENTS;
 
   return {
     cnpjKey,
     merchantName: (
       process.env.PIX_MERCHANT_NAME?.trim() ||
       fileCfg.merchantName ||
+      publicDefaults.merchantName ||
       'ROYAL CUP POA'
     ).trim(),
     merchantCity: (
       process.env.PIX_MERCHANT_CITY?.trim() ||
       fileCfg.merchantCity ||
+      publicDefaults.merchantCity ||
       'Porto Alegre'
     ).trim(),
     bankName: (
       process.env.PIX_BANK_NAME?.trim() ||
       fileCfg.bankName ||
+      publicDefaults.bankName ||
       'Nubank PJ'
     ).trim(),
     feeCents,
@@ -451,72 +482,12 @@ async function renderPixQrBuffer(pixPayload: string): Promise<Buffer | null> {
   }
 }
 
-function buildRotatingPixInfo(
-  cfg: ServerPaymentConfig,
-  rawRefInput: unknown,
-  forceRefresh: boolean,
-) {
-  const pixConfigured = Boolean(cfg.cnpjKey && isValidCnpjServer(cfg.cnpjKey));
-  const ttlSeconds = 300;
-  const now = Date.now();
-  const bucket = Math.floor(now / (ttlSeconds * 1000));
-  const expiresAt = forceRefresh
-    ? now + ttlSeconds * 1000
-    : (bucket + 1) * ttlSeconds * 1000;
-  const remainingSeconds = forceRefresh
-    ? ttlSeconds
-    : Math.max(1, Math.ceil((expiresAt - now) / 1000));
-
-  if (!pixConfigured) {
-    return {
-      pixConfigured: false,
-      pixPayload: '',
-      txId: '',
-      ttlSeconds,
-      remainingSeconds,
-      expiresAt,
-    };
-  }
-
-  const rawRef =
-    typeof rawRefInput === 'string'
-      ? rawRefInput.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12)
-      : '';
-  const rotationTag = forceRefresh
-    ? crypto.randomBytes(3).toString('hex').toUpperCase()
-    : crypto
-        .createHmac('sha256', SESSION_SECRET)
-        .update(`${bucket}:${rawRef}:${cfg.feeCents}`)
-        .digest('hex')
-        .slice(0, 6)
-        .toUpperCase();
-  const txId = rawRef
-    ? `${rawRef}T${rotationTag}`.slice(0, 25)
-    : `RCPOA${rotationTag}`;
-
-  const pixPayload = buildPixBrCode({
-    cnpjKey: cfg.cnpjKey,
-    merchantName: cfg.merchantName,
-    merchantCity: cfg.merchantCity,
-    amountCents: cfg.feeCents,
-    txId,
-  });
-
-  return {
-    pixConfigured: true,
-    pixPayload,
-    txId,
-    ttlSeconds,
-    remainingSeconds,
-    expiresAt,
-  };
-}
-
 function toPublicPaymentConfig(cfg: ServerPaymentConfig) {
   const pixConfigured = Boolean(cfg.cnpjKey && isValidCnpjServer(cfg.cnpjKey));
   return {
     feeCents: cfg.feeCents,
     pixConfigured,
+    pixMode: 'static' as const,
     pixPayload: pixConfigured ? getStaticPixPayload(cfg) : '',
     envManaged: isPaymentEnvManaged(),
     cnpjFormatted: pixConfigured ? formatCnpjServer(cfg.cnpjKey) : '',
@@ -1189,19 +1160,16 @@ async function startServer() {
     },
   );
 
-  // Rotates Pix BR Code every 5 minutes (300 seconds) with a fresh alphanumeric TxID
-  app.get('/api/payment/qrcode', async (req: Request, res: Response) => {
+  // Serves the official static Pix BR Code (no simulated expiration without a dynamic bank PSP)
+  app.get('/api/payment/qrcode', async (_req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const cfg = getEffectivePaymentConfig();
-    const info = buildRotatingPixInfo(
-      cfg,
-      req.query.ref,
-      req.query.force === '1',
-    );
+    const pixConfigured = Boolean(cfg.cnpjKey && isValidCnpjServer(cfg.cnpjKey));
 
-    if (!info.pixConfigured) {
+    if (!pixConfigured) {
       res.json({
         pixConfigured: false,
+        pixMode: 'static',
         pixPayload: '',
         qrSvg: null,
         qrDataUrl: '',
@@ -1210,20 +1178,19 @@ async function startServer() {
         merchantName: '',
         merchantCity: cfg.merchantCity,
         bankName: cfg.bankName || 'Nubank PJ',
-        ttlSeconds: info.ttlSeconds,
-        remainingSeconds: info.remainingSeconds,
-        expiresAt: new Date(info.expiresAt).toISOString(),
         txId: '',
       });
       return;
     }
 
-    const qrSvg = renderPixQrSvgData(info.pixPayload);
-    const qrDataUrl = await renderPixQrDataUrl(info.pixPayload);
+    const pixPayload = getStaticPixPayload(cfg);
+    const qrSvg = renderPixQrSvgData(pixPayload);
+    const qrDataUrl = await renderPixQrDataUrl(pixPayload);
 
     res.json({
       pixConfigured: true,
-      pixPayload: info.pixPayload,
+      pixMode: 'static',
+      pixPayload,
       qrSvg,
       qrDataUrl,
       amountCents: cfg.feeCents,
@@ -1231,27 +1198,21 @@ async function startServer() {
       merchantName: cfg.merchantName,
       merchantCity: cfg.merchantCity,
       bankName: cfg.bankName || 'Nubank PJ',
-      ttlSeconds: info.ttlSeconds,
-      remainingSeconds: info.remainingSeconds,
-      expiresAt: new Date(info.expiresAt).toISOString(),
-      txId: info.txId,
+      txId: STATIC_PIX_TXID,
     });
   });
 
-  // Real PNG binary endpoint for the rotating Pix QR Code (cache-free fallback)
-  app.get('/api/payment/qrcode.png', async (req: Request, res: Response) => {
+  // Real PNG binary endpoint for the official static Pix QR Code
+  app.get('/api/payment/qrcode.png', async (_req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const cfg = getEffectivePaymentConfig();
-    const info = buildRotatingPixInfo(
-      cfg,
-      req.query.ref,
-      req.query.force === '1',
-    );
-    if (!info.pixConfigured || !info.pixPayload) {
+    const pixConfigured = Boolean(cfg.cnpjKey && isValidCnpjServer(cfg.cnpjKey));
+    const pixPayload = pixConfigured ? getStaticPixPayload(cfg) : '';
+    if (!pixConfigured || !pixPayload) {
       res.status(404).end();
       return;
     }
-    const pngBuffer = await renderPixQrBuffer(info.pixPayload);
+    const pngBuffer = await renderPixQrBuffer(pixPayload);
     if (!pngBuffer) {
       res.status(500).end();
       return;

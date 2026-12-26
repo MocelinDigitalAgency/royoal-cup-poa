@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Royal Cup POA</title>
+    <script>
+      (function () {
+        var path = window.location.pathname || '/';
+        var normalized = path.replace(/\/+$/, '').toLowerCase();
+        if (normalized === '/pagamento') {
+          window.location.replace('/#pagamento');
+        } else {
+          window.location.replace('/');
+        }
+      })();
+    </script>
+  </head>
+  <body></body>
+</html>

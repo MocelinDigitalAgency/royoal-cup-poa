@@ -276,6 +276,7 @@ export default function App() {
             pixPayload: string;
             qrSvg?: QrSvgData | null;
             qrDataUrl?: string;
+            pixMode?: 'static' | 'dynamic';
             cnpjFormatted: string;
             merchantName: string;
             merchantCity: string;

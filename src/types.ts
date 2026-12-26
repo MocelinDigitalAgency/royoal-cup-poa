@@ -22,6 +22,7 @@ export interface PublicPaymentConfig {
   pixPayload?: string;
   qrSvg?: QrSvgData | null;
   qrDataUrl?: string;
+  pixMode?: 'static' | 'dynamic';
   envManaged: boolean;
   cnpjFormatted: string;
   cnpjDigits?: string;
@@ -47,6 +48,7 @@ export interface PaymentCheckoutSession {
   pixPayload: string;
   qrSvg?: QrSvgData | null;
   qrDataUrl?: string;
+  pixMode?: 'static' | 'dynamic';
   cnpjFormatted: string;
   merchantName: string;
   merchantCity: string;
