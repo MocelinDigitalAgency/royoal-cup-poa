@@ -610,13 +610,13 @@ export function RegistrationSection({
                   </button>
 
                   <p className="text-center text-xs text-gold-700">
-                    Já realizou sua inscrição e quer concluir o Pix?{' '}
+                    Já realizou sua inscrição?{' '}
                     <button
                       type="button"
                       onClick={onOpenPayment}
                       className="cursor-pointer font-bold text-gold-800 underline decoration-gold-400 underline-offset-4 hover:text-obsidian-950"
                     >
-                      Abrir página de pagamento (/pagamento)
+                      Consultar minha inscrição / Página de pagamento
                     </button>
                   </p>
                 </form>

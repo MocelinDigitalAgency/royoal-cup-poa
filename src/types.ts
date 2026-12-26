@@ -1,6 +1,6 @@
 export type TeamStatus = 'confirmed' | 'pending' | 'declined';
 export type RegistrationStatus = 'pending' | 'approved' | 'declined';
-export type PaymentStatus = 'awaiting_payment' | 'under_review' | 'paid';
+export type PaymentStatus = 'awaiting_payment' | 'under_review' | 'paid' | 'not_found';
 export type MatchStage = 'group' | 'quarterfinal' | 'semifinal' | 'third_place' | 'final';
 export type MatchStatus = 'scheduled' | 'finished' | 'postponed';
 
@@ -62,6 +62,7 @@ export interface PaymentCheckoutSession {
   athleteName: string;
   teamName: string;
   jerseyNumber: number;
+  registrationStatus?: RegistrationStatus;
   paymentStatus: PaymentStatus;
   paymentNotifiedAt?: string;
   paymentConfirmedAt?: string;

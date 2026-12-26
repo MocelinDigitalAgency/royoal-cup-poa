@@ -9,7 +9,9 @@
         var path = window.location.pathname || '/';
         var normalized = path.replace(/\/+$/, '').toLowerCase();
         if (normalized === '/pagamento') {
-          window.location.replace('/#pagamento');
+          window.location.replace('/#pagamento' + (window.location.search || ''));
+        } else if (normalized === '/confirmacao') {
+          window.location.replace('/#confirmacao' + (window.location.search || ''));
         } else {
           window.location.replace('/');
         }

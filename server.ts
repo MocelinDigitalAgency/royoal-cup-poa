@@ -5,6 +5,18 @@ import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import express, { type Request, type Response } from 'express';
 import QRCode from 'qrcode';
+import {
+  createRoyalCupStorage,
+  DuplicateTransactionError,
+  StorageUnavailableError,
+  type PaymentHistoryEntryServer,
+  type PaymentStatusServer,
+  type ServerAthleteRegistration,
+  type ServerPaymentConfig,
+  type ServerRegulationArticle,
+  type ServerSiteSettings,
+  type ValidatedReceiptPayload,
+} from './server/storage.ts';
 
 dotenv.config();
 
@@ -12,6 +24,19 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const isProduction = process.env.NODE_ENV === 'production';
 const PORT = Number(process.env.PORT || 3000);
+
+function resolveProjectRoot(): string {
+  const candidates = [__dirname, path.resolve(__dirname, '..'), process.cwd()];
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, 'src', 'config', 'publicPixConfig.json'))) {
+      return dir;
+    }
+  }
+  return process.cwd();
+}
+
+const ROOT_DIR = resolveProjectRoot();
+const storage = createRoyalCupStorage({ rootDir: ROOT_DIR, isProduction });
 
 interface OrganizerRecord {
   id: 'manoella' | 'arthur';
@@ -35,6 +60,7 @@ interface ActiveSession {
   organizerId: OrganizerRecord['id'];
   displayName: string;
   expiresAt: number;
+  jti: string;
 }
 
 const ORGANIZERS: OrganizerRecord[] = [
@@ -58,101 +84,18 @@ const SESSION_SECRET =
   crypto.randomBytes(32).toString('hex');
 
 const CREDENTIALS_STORE_PATH = path.resolve(
-  __dirname,
+  ROOT_DIR,
   '.royal-cup-admin-creds.json',
 );
-const REGISTRATIONS_STORE_PATH = path.resolve(
-  __dirname,
-  '.royal-cup-registrations.json',
-);
-const PAYMENT_CONFIG_STORE_PATH = path.resolve(
-  __dirname,
-  '.royal-cup-payment-config.json',
-);
 const PUBLIC_PIX_CONFIG_PATH = path.resolve(
-  __dirname,
+  ROOT_DIR,
   'src',
   'config',
   'publicPixConfig.json',
 );
-const SETTINGS_STORE_PATH = path.resolve(
-  __dirname,
-  '.royal-cup-settings.json',
-);
-const RECEIPTS_STORE_DIR = path.resolve(__dirname, '.royal-cup-receipts');
 const MAX_RECEIPT_BYTES = 4 * 1024 * 1024; // 4 MB decoded
 const DEFAULT_FEE_CENTS = 4000; // R$ 40,00 per athlete
 const STATIC_PIX_TXID = 'ROYALCUPPOA';
-
-type PaymentStatusServer = 'awaiting_payment' | 'under_review' | 'paid';
-
-interface ServerPaymentConfig {
-  cnpjKey: string; // 14 digits only
-  merchantName: string;
-  merchantCity: string;
-  bankName: string;
-  feeCents: number;
-  debitCardEnabled: boolean;
-  checkoutUrl: string;
-  updatedAt: string;
-  updatedBy: string;
-}
-
-type PaymentHistoryActionServer =
-  | 'notified'
-  | 'confirmed'
-  | 'rejected'
-  | 'webhook_confirmed'
-  | 'recovery_requested'
-  | 'manual_linked';
-
-interface PaymentHistoryEntryServer {
-  id: string;
-  action: PaymentHistoryActionServer;
-  at: string;
-  actor: string;
-  amountCents: number;
-  transactionId?: string;
-  note?: string;
-}
-
-interface ServerAthleteRegistration {
-  id: string;
-  fullName: string;
-  age: number;
-  phone: string;
-  jerseyNumber: number;
-  teamName: string;
-  teamId: string;
-  status: 'pending' | 'approved' | 'declined';
-  acceptedRegulation: boolean;
-  acceptedPrivacy: boolean;
-  goals: number;
-  createdAt: string;
-  paymentStatus: PaymentStatusServer;
-  paymentAmountCents: number;
-  paymentRef: string;
-  paymentTokenHash: string;
-  paymentPayerName?: string;
-  paymentReceiptRef?: string;
-  paymentPayerBank?: string;
-  paymentNotifiedAt?: string;
-  paymentConfirmedAt?: string;
-  paymentConfirmedBy?: string;
-  paymentTransactionId?: string;
-  paymentRejectedAt?: string;
-  paymentRejectedBy?: string;
-  paymentRejectionReason?: string;
-  paymentReceiptStoredFile?: string;
-  paymentReceiptOriginalName?: string;
-  paymentReceiptMime?: string;
-  paymentReceiptUploadedAt?: string;
-  paymentRecoveryRequested?: boolean;
-  paymentRecoveryRequestedAt?: string;
-  paymentRecoveryNote?: string;
-  paymentLinkedManually?: boolean;
-  paymentHistory?: PaymentHistoryEntryServer[];
-}
 
 function normalizeTransactionIdServer(raw: unknown): string {
   if (typeof raw !== 'string') return '';
@@ -203,136 +146,19 @@ function appendPaymentHistory(
   return [next, ...list].slice(0, 50);
 }
 
-function readRegistrationsFile(): ServerAthleteRegistration[] {
-  try {
-    if (!fs.existsSync(REGISTRATIONS_STORE_PATH)) return [];
-    const raw = fs.readFileSync(REGISTRATIONS_STORE_PATH, 'utf8');
-    const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) return [];
-    return (parsed as Partial<ServerAthleteRegistration>[]).map((item) => ({
-      id: String(item.id ?? ''),
-      fullName: String(item.fullName ?? ''),
-      age: Number(item.age ?? 18),
-      phone: String(item.phone ?? ''),
-      jerseyNumber: Number(item.jerseyNumber ?? 0),
-      teamName: String(item.teamName ?? ''),
-      teamId: String(item.teamId ?? ''),
-      status:
-        item.status === 'approved' || item.status === 'declined'
-          ? item.status
-          : 'pending',
-      acceptedRegulation: Boolean(item.acceptedRegulation),
-      acceptedPrivacy: Boolean(item.acceptedPrivacy),
-      goals: Number(item.goals ?? 0),
-      createdAt: String(item.createdAt ?? new Date().toISOString()),
-      paymentStatus:
-        item.paymentStatus === 'paid' || item.paymentStatus === 'under_review'
-          ? item.paymentStatus
-          : 'awaiting_payment',
-      paymentAmountCents:
-        typeof item.paymentAmountCents === 'number' &&
-        Number.isFinite(item.paymentAmountCents) &&
-        item.paymentAmountCents > 0
-          ? Math.floor(item.paymentAmountCents)
-          : DEFAULT_FEE_CENTS,
-      paymentRef: String(item.paymentRef ?? ''),
-      paymentTokenHash: String(item.paymentTokenHash ?? ''),
-      paymentPayerName: item.paymentPayerName
-        ? String(item.paymentPayerName)
-        : undefined,
-      paymentReceiptRef: item.paymentReceiptRef
-        ? String(item.paymentReceiptRef)
-        : undefined,
-      paymentPayerBank: item.paymentPayerBank
-        ? String(item.paymentPayerBank)
-        : undefined,
-      paymentNotifiedAt: item.paymentNotifiedAt
-        ? String(item.paymentNotifiedAt)
-        : undefined,
-      paymentConfirmedAt: item.paymentConfirmedAt
-        ? String(item.paymentConfirmedAt)
-        : undefined,
-      paymentConfirmedBy: item.paymentConfirmedBy
-        ? String(item.paymentConfirmedBy)
-        : undefined,
-      paymentTransactionId: item.paymentTransactionId
-        ? normalizeTransactionIdServer(item.paymentTransactionId)
-        : undefined,
-      paymentRejectedAt: item.paymentRejectedAt
-        ? String(item.paymentRejectedAt)
-        : undefined,
-      paymentRejectedBy: item.paymentRejectedBy
-        ? String(item.paymentRejectedBy)
-        : undefined,
-      paymentRejectionReason: item.paymentRejectionReason
-        ? String(item.paymentRejectionReason).slice(0, 160)
-        : undefined,
-      paymentReceiptStoredFile: item.paymentReceiptStoredFile
-        ? path.basename(String(item.paymentReceiptStoredFile))
-        : undefined,
-      paymentReceiptOriginalName: item.paymentReceiptOriginalName
-        ? sanitizeReceiptDisplayName(String(item.paymentReceiptOriginalName))
-        : undefined,
-      paymentReceiptMime:
-        item.paymentReceiptMime === 'image/jpeg' ||
-        item.paymentReceiptMime === 'image/png' ||
-        item.paymentReceiptMime === 'image/webp' ||
-        item.paymentReceiptMime === 'application/pdf'
-          ? item.paymentReceiptMime
-          : undefined,
-      paymentReceiptUploadedAt: item.paymentReceiptUploadedAt
-        ? String(item.paymentReceiptUploadedAt)
-        : undefined,
-      paymentRecoveryRequested: Boolean(item.paymentRecoveryRequested),
-      paymentRecoveryRequestedAt: item.paymentRecoveryRequestedAt
-        ? String(item.paymentRecoveryRequestedAt)
-        : undefined,
-      paymentRecoveryNote: item.paymentRecoveryNote
-        ? String(item.paymentRecoveryNote).slice(0, 300)
-        : undefined,
-      paymentLinkedManually: Boolean(item.paymentLinkedManually),
-      paymentHistory: Array.isArray(item.paymentHistory)
-        ? item.paymentHistory
-            .filter(
-              (h): h is PaymentHistoryEntryServer =>
-                Boolean(h) &&
-                typeof h === 'object' &&
-                typeof (h as PaymentHistoryEntryServer).at === 'string' &&
-                ((h as PaymentHistoryEntryServer).action === 'notified' ||
-                  (h as PaymentHistoryEntryServer).action === 'confirmed' ||
-                  (h as PaymentHistoryEntryServer).action === 'rejected' ||
-                  (h as PaymentHistoryEntryServer).action === 'webhook_confirmed' ||
-                  (h as PaymentHistoryEntryServer).action === 'recovery_requested' ||
-                  (h as PaymentHistoryEntryServer).action === 'manual_linked'),
-            )
-            .slice(0, 50)
-            .map((h) => ({
-              id: String(h.id || `pay_${crypto.randomBytes(4).toString('hex')}`),
-              action: h.action,
-              at: String(h.at),
-              actor: String(h.actor || 'Organização').slice(0, 80),
-              amountCents:
-                typeof h.amountCents === 'number' &&
-                Number.isFinite(h.amountCents) &&
-                h.amountCents > 0
-                  ? Math.floor(h.amountCents)
-                  : DEFAULT_FEE_CENTS,
-              transactionId: h.transactionId
-                ? normalizeTransactionIdServer(h.transactionId)
-                : undefined,
-              note: h.note ? String(h.note).slice(0, 240) : undefined,
-            }))
-        : undefined,
-    }));
-  } catch {
-    return [];
+function handleStorageError(err: unknown, res: Response): void {
+  if (err instanceof DuplicateTransactionError) {
+    res.status(409).json({ error: err.message });
+    return;
   }
-}
-
-function writeRegistrationsFile(items: ServerAthleteRegistration[]): void {
-  fs.writeFileSync(REGISTRATIONS_STORE_PATH, JSON.stringify(items, null, 2), {
-    mode: 0o600,
-    encoding: 'utf8',
+  if (err instanceof StorageUnavailableError) {
+    res.status(503).json({ error: err.message });
+    return;
+  }
+  const errName = err instanceof Error ? err.name : 'UnknownError';
+  console.error(`[RoyalCup API] Storage error (${errName})`);
+  res.status(500).json({
+    error: 'Erro interno ao processar a solicitação. Tente novamente em instantes.',
   });
 }
 
@@ -344,40 +170,8 @@ function sanitizeReceiptDisplayName(name: string): string {
     .slice(0, 80) || 'comprovante';
 }
 
-function resolveConfinedReceiptPath(storedFile: string): string | null {
-  const safeName = path.basename(storedFile);
-  if (!safeName || !/^rcpt_[a-f0-9]{24}\.(jpg|png|webp|pdf)$/.test(safeName)) {
-    return null;
-  }
-  const resolved = path.resolve(RECEIPTS_STORE_DIR, safeName);
-  if (!resolved.startsWith(RECEIPTS_STORE_DIR + path.sep)) {
-    return null;
-  }
-  return resolved;
-}
-
-function removeStoredReceiptFile(storedFile?: string): void {
-  if (!storedFile) return;
-  const resolved = resolveConfinedReceiptPath(storedFile);
-  if (!resolved) return;
-  try {
-    if (fs.existsSync(resolved)) {
-      fs.unlinkSync(resolved);
-    }
-  } catch {
-    // Ignore cleanup errors
-  }
-}
-
-interface ValidatedReceipt {
-  buffer: Buffer;
-  mime: 'image/jpeg' | 'image/png' | 'image/webp' | 'application/pdf';
-  ext: 'jpg' | 'png' | 'webp' | 'pdf';
-  originalName: string;
-}
-
 function parseAndValidateReceiptFile(raw: unknown): {
-  receipt?: ValidatedReceipt;
+  receipt?: ValidatedReceiptPayload;
   error?: string;
 } {
   if (raw === undefined || raw === null) return {};
@@ -401,7 +195,7 @@ function parseAndValidateReceiptFile(raw: unknown): {
     };
   }
 
-  const declaredMime = match[1] as ValidatedReceipt['mime'];
+  const declaredMime = match[1] as ValidatedReceiptPayload['mime'];
   const base64Payload = match[2];
   // Quick pre-decode cap to prevent large memory allocations
   if (base64Payload.length > Math.ceil((MAX_RECEIPT_BYTES * 4) / 3) + 64) {
@@ -433,7 +227,7 @@ function parseAndValidateReceiptFile(raw: unknown): {
     buffer.subarray(8, 12).toString('ascii') === 'WEBP';
   const isPdf = buffer.subarray(0, 5).toString('ascii') === '%PDF-';
 
-  let verifiedExt: ValidatedReceipt['ext'] | null = null;
+  let verifiedExt: ValidatedReceiptPayload['ext'] | null = null;
   if (declaredMime === 'image/jpeg' && isJpeg) verifiedExt = 'jpg';
   else if (declaredMime === 'image/png' && isPng) verifiedExt = 'png';
   else if (declaredMime === 'image/webp' && isWebp) verifiedExt = 'webp';
@@ -460,17 +254,6 @@ function parseAndValidateReceiptFile(raw: unknown): {
   };
 }
 
-function saveValidatedReceiptFile(receipt: ValidatedReceipt): string {
-  fs.mkdirSync(RECEIPTS_STORE_DIR, { recursive: true, mode: 0o700 });
-  const storedFile = `rcpt_${crypto.randomBytes(12).toString('hex')}.${receipt.ext}`;
-  const resolved = resolveConfinedReceiptPath(storedFile);
-  if (!resolved) {
-    throw new Error('Falha ao definir caminho seguro do comprovante.');
-  }
-  fs.writeFileSync(resolved, receipt.buffer, { mode: 0o600 });
-  return storedFile;
-}
-
 function sanitizeRegistrationForAdmin(item: ServerAthleteRegistration) {
   const {
     paymentTokenHash: _hiddenToken,
@@ -479,7 +262,7 @@ function sanitizeRegistrationForAdmin(item: ServerAthleteRegistration) {
   } = item;
   return {
     ...safe,
-    hasReceipt: Boolean(paymentReceiptStoredFile),
+    hasReceipt: Boolean(item.hasReceipt || paymentReceiptStoredFile),
   };
 }
 
@@ -546,72 +329,6 @@ function isSafeHttpsUrl(value: string): boolean {
   }
 }
 
-function readPaymentConfigFile(): Partial<ServerPaymentConfig> {
-  try {
-    if (!fs.existsSync(PAYMENT_CONFIG_STORE_PATH)) return {};
-    const raw = fs.readFileSync(PAYMENT_CONFIG_STORE_PATH, 'utf8');
-    const parsed = JSON.parse(raw) as unknown;
-    return parsed && typeof parsed === 'object'
-      ? (parsed as Partial<ServerPaymentConfig>)
-      : {};
-  } catch {
-    return {};
-  }
-}
-
-function writePaymentConfigFile(config: ServerPaymentConfig): void {
-  fs.writeFileSync(PAYMENT_CONFIG_STORE_PATH, JSON.stringify(config, null, 2), {
-    mode: 0o600,
-    encoding: 'utf8',
-  });
-}
-
-interface ServerRegulationArticle {
-  id: string;
-  title: string;
-  content: string;
-}
-
-interface ServerSiteSettings {
-  whatsappNumber: string;
-  instagramHandle: string;
-  contactEmail: string;
-  locationVenue: string;
-  regulationTitle: string;
-  regulationSummary: string;
-  regulationUpdatedAt: string;
-  regulationUpdatedBy: string;
-  regulationPdfUrl: string;
-  regulationPdfName: string;
-  regulationPdfDataUrl: string;
-  regulationArticles: ServerRegulationArticle[];
-  contactUpdatedAt: string;
-  contactUpdatedBy: string;
-  kickoffIsoDate: string;
-  kickoffUpdatedAt: string;
-  kickoffUpdatedBy: string;
-}
-
-function readSiteSettingsFile(): Partial<ServerSiteSettings> {
-  try {
-    if (!fs.existsSync(SETTINGS_STORE_PATH)) return {};
-    const raw = fs.readFileSync(SETTINGS_STORE_PATH, 'utf8');
-    const parsed = JSON.parse(raw) as unknown;
-    return parsed && typeof parsed === 'object'
-      ? (parsed as Partial<ServerSiteSettings>)
-      : {};
-  } catch {
-    return {};
-  }
-}
-
-function writeSiteSettingsFile(settings: Partial<ServerSiteSettings>): void {
-  fs.writeFileSync(SETTINGS_STORE_PATH, JSON.stringify(settings, null, 2), {
-    mode: 0o600,
-    encoding: 'utf8',
-  });
-}
-
 function isSafePdfDataUrl(value: string): boolean {
   if (!value) return true;
   if (!value.startsWith('data:application/pdf;base64,')) return false;
@@ -636,8 +353,8 @@ function readPublicPixDefaults(): Partial<ServerPaymentConfig> {
   }
 }
 
-function getEffectivePaymentConfig(): ServerPaymentConfig {
-  const fileCfg = readPaymentConfigFile();
+async function getEffectivePaymentConfig(): Promise<ServerPaymentConfig> {
+  const fileCfg = await storage.readPaymentConfig();
   const publicDefaults = readPublicPixDefaults();
   const envCnpj = onlyDigitsServer(process.env.PIX_CNPJ_KEY?.trim() || '');
   const defaultCnpj = onlyDigitsServer(publicDefaults.cnpjKey || '');
@@ -774,8 +491,9 @@ async function renderPixQrBuffer(pixPayload: string): Promise<Buffer | null> {
   }
 }
 
+// Manual Pix verification only (automatic bank integration intentionally disabled)
 function isBankIntegrationConfigured(): boolean {
-  return Boolean(process.env.PAYMENT_WEBHOOK_SECRET?.trim());
+  return false;
 }
 
 function toPublicPaymentConfig(cfg: ServerPaymentConfig) {
@@ -865,12 +583,11 @@ function buildPixBrCode(params: {
   return `${withoutCrc}${computeCrc16Ccitt(withoutCrc)}`;
 }
 
-// In-memory revoked/active session store keyed by token hash
-const activeSessions = new Map<string, ActiveSession>();
+// Revoked signed session JTIs (pruned on expiry)
+const revokedSessionIds = new Map<string, number>();
 
-// Short-lived tokens proving the caller passed the Master Password gate
+// Short-lived signed tokens proving the caller passed the Master Password gate
 const MASTER_TOKEN_TTL_MS = 1000 * 60 * 15; // 15 minutes
-const activeMasterTokens = new Map<string, number>();
 
 // Lightweight IP rate limiter for login attempts
 const loginAttempts = new Map<string, { count: number; resetAt: number }>();
@@ -917,7 +634,77 @@ function timingSafeHexEqual(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
+function sha256Hex(value: string): string {
+  return crypto.createHash('sha256').update(value).digest('hex');
+}
+
+function verifyPaymentToken(token: string, storedHash: string): boolean {
+  if (!token || token.length < 10 || !storedHash) return false;
+  return (
+    timingSafeHexEqual(sha256Hex(token), storedHash) ||
+    timingSafeHexEqual(hashToken(token), storedHash)
+  );
+}
+
+function paymentStatusToApiCode(
+  status: PaymentStatusServer,
+): 'PENDENTE' | 'AGUARDANDO_CONFERENCIA' | 'PAGO' | 'NAO_LOCALIZADO' {
+  if (status === 'paid') return 'PAGO';
+  if (status === 'under_review') return 'AGUARDANDO_CONFERENCIA';
+  if (status === 'not_found') return 'NAO_LOCALIZADO';
+  return 'PENDENTE';
+}
+
+function signStatelessToken(payload: Record<string, unknown>): string {
+  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString(
+    'base64url',
+  );
+  const sigB64 = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(payloadB64)
+    .digest('base64url');
+  return `${payloadB64}.${sigB64}`;
+}
+
+function verifyStatelessToken<T extends { exp?: unknown }>(
+  token: string,
+): T | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payloadB64, sigB64] = parts;
+  if (!payloadB64 || !sigB64) return null;
+  const expectedSig = crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(payloadB64)
+    .digest('base64url');
+  if (!timingSafeStringEqual(sigB64, expectedSig)) return null;
+  try {
+    const parsed = JSON.parse(
+      Buffer.from(payloadB64, 'base64url').toString('utf8'),
+    ) as T;
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      typeof parsed.exp !== 'number' ||
+      Date.now() > parsed.exp
+    ) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function pruneRevokedSessions(): void {
+  const now = Date.now();
+  for (const [jti, exp] of revokedSessionIds.entries()) {
+    if (now > exp) revokedSessionIds.delete(jti);
+  }
+}
+
 function readCredentialsFile(): CredentialsFile {
+  if (isProduction) return {};
   try {
     if (!fs.existsSync(CREDENTIALS_STORE_PATH)) return {};
     const raw = fs.readFileSync(CREDENTIALS_STORE_PATH, 'utf8');
@@ -929,6 +716,7 @@ function readCredentialsFile(): CredentialsFile {
 }
 
 function writeCredentialsFile(data: CredentialsFile): void {
+  if (isProduction) return;
   fs.writeFileSync(CREDENTIALS_STORE_PATH, JSON.stringify(data, null, 2), {
     mode: 0o600,
     encoding: 'utf8',
@@ -941,6 +729,7 @@ function isAnyEnvPasswordSet(): boolean {
 
 function isOrganizerConfigured(org: OrganizerRecord): boolean {
   if (process.env[org.envVar]?.trim()) return true;
+  if (isProduction) return false;
   const fileCreds = readCredentialsFile();
   return Boolean(fileCreds[org.id]?.hashHex && fileCreds[org.id]?.salt);
 }
@@ -955,6 +744,7 @@ function isMasterEnvSet(): boolean {
 
 function isMasterConfigured(): boolean {
   if (isMasterEnvSet()) return true;
+  if (isProduction) return false;
   const fileCreds = readCredentialsFile();
   return Boolean(fileCreds.master?.hashHex && fileCreds.master?.salt);
 }
@@ -964,6 +754,7 @@ function verifyMasterPassword(password: string): boolean {
   if (envMaster) {
     return timingSafeStringEqual(password, envMaster);
   }
+  if (isProduction) return false;
   const fileCreds = readCredentialsFile();
   if (!fileCreds.master?.salt || !fileCreds.master?.hashHex) return false;
   const candidateHex = deriveScryptHex(password, fileCreds.master.salt);
@@ -971,22 +762,20 @@ function verifyMasterPassword(password: string): boolean {
 }
 
 function createMasterToken(): string {
-  const token = crypto.randomBytes(24).toString('base64url');
-  activeMasterTokens.set(hashToken(token), Date.now() + MASTER_TOKEN_TTL_MS);
-  return token;
+  return signStatelessToken({
+    typ: 'master',
+    jti: crypto.randomBytes(12).toString('base64url'),
+    exp: Date.now() + MASTER_TOKEN_TTL_MS,
+  });
 }
 
 function hasValidMasterToken(req: Request): boolean {
   const header = req.headers['x-master-token'];
   if (typeof header !== 'string' || header.trim().length < 10) return false;
-  const key = hashToken(header.trim());
-  const expiresAt = activeMasterTokens.get(key);
-  if (!expiresAt) return false;
-  if (Date.now() > expiresAt) {
-    activeMasterTokens.delete(key);
-    return false;
-  }
-  return true;
+  const parsed = verifyStatelessToken<{ typ?: unknown; exp?: unknown }>(
+    header.trim(),
+  );
+  return Boolean(parsed && parsed.typ === 'master');
 }
 
 function verifyOrganizerPassword(org: OrganizerRecord, password: string): boolean {
@@ -994,6 +783,7 @@ function verifyOrganizerPassword(org: OrganizerRecord, password: string): boolea
   if (envPass) {
     return timingSafeStringEqual(password, envPass);
   }
+  if (isProduction) return false;
   const fileCreds = readCredentialsFile();
   const stored = fileCreds[org.id];
   if (!stored?.salt || !stored?.hashHex) return false;
@@ -1011,21 +801,38 @@ function extractBearerToken(req: Request): string | null {
 function getAuthenticatedSession(req: Request): ActiveSession | null {
   const token = extractBearerToken(req);
   if (!token) return null;
-  const key = hashToken(token);
-  const session = activeSessions.get(key);
-  if (!session) return null;
-  if (Date.now() > session.expiresAt) {
-    activeSessions.delete(key);
+  const parsed = verifyStatelessToken<{
+    typ?: unknown;
+    sub?: unknown;
+    name?: unknown;
+    jti?: unknown;
+    exp?: unknown;
+  }>(token);
+  if (
+    !parsed ||
+    parsed.typ !== 'session' ||
+    typeof parsed.jti !== 'string' ||
+    typeof parsed.exp !== 'number' ||
+    (parsed.sub !== 'manoella' && parsed.sub !== 'arthur') ||
+    typeof parsed.name !== 'string'
+  ) {
     return null;
   }
-  return session;
+  if (revokedSessionIds.has(parsed.jti)) return null;
+  return {
+    organizerId: parsed.sub,
+    displayName: parsed.name,
+    expiresAt: parsed.exp,
+    jti: parsed.jti,
+  };
+}
+
+function getClientIp(req: Request): string {
+  return req.ip || req.socket.remoteAddress || 'unknown';
 }
 
 function checkRateLimit(req: Request): boolean {
-  const ip =
-    (typeof req.headers['x-forwarded-for'] === 'string'
-      ? req.headers['x-forwarded-for'].split(',')[0].trim()
-      : req.socket.remoteAddress) || 'unknown';
+  const ip = getClientIp(req);
   const now = Date.now();
   const entry = loginAttempts.get(ip);
   if (!entry || now > entry.resetAt) {
@@ -1038,10 +845,7 @@ function checkRateLimit(req: Request): boolean {
 }
 
 function checkLookupRateLimit(req: Request): boolean {
-  const ip =
-    (typeof req.headers['x-forwarded-for'] === 'string'
-      ? req.headers['x-forwarded-for'].split(',')[0].trim()
-      : req.socket.remoteAddress) || 'unknown';
+  const ip = getClientIp(req);
   const now = Date.now();
   const entry = lookupAttempts.get(ip);
   if (!entry || now > entry.resetAt) {
@@ -1054,19 +858,19 @@ function checkLookupRateLimit(req: Request): boolean {
 }
 
 function createSessionToken(org: OrganizerRecord): string {
-  const token = crypto.randomBytes(32).toString('base64url');
-  const key = hashToken(token);
-  activeSessions.set(key, {
-    organizerId: org.id,
-    displayName: org.displayName,
-    expiresAt: Date.now() + SESSION_TTL_MS,
+  return signStatelessToken({
+    typ: 'session',
+    sub: org.id,
+    name: org.displayName,
+    jti: crypto.randomBytes(16).toString('base64url'),
+    exp: Date.now() + SESSION_TTL_MS,
   });
-  return token;
 }
 
 async function startServer() {
   const app = express();
   app.disable('x-powered-by');
+  app.set('trust proxy', 1);
   // Never expose private server-side data files, env files, or uploaded receipts via Vite/static middleware
   app.use((req: Request, res: Response, next) => {
     const decodedPath = (() => {
@@ -1082,8 +886,38 @@ async function startServer() {
     }
     next();
   });
+  // Strict CORS allowlist for cross-origin calls from GitHub Pages (https://royalcupoa.com.br)
+  const allowedOrigins = new Set<string>([
+    'https://royalcupoa.com.br',
+    'https://www.royalcupoa.com.br',
+    ...(process.env.ALLOWED_ORIGINS || '')
+      .split(',')
+      .map((s) => s.trim().replace(/\/+$/, ''))
+      .filter((s) => /^https:\/\/[a-z0-9.-]+(:\d+)?$/i.test(s)),
+  ]);
+  app.use('/api', (req: Request, res: Response, next) => {
+    const origin = req.headers.origin;
+    if (typeof origin === 'string' && allowedOrigins.has(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader(
+        'Access-Control-Allow-Methods',
+        'GET,POST,PUT,DELETE,OPTIONS',
+      );
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type,Authorization,X-Master-Token',
+      );
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+    }
+    next();
+  });
+
   const defaultJsonParser = express.json({ limit: '64kb' });
-  const receiptJsonParser = express.json({ limit: '6mb' });
+  const receiptJsonParser = express.json({ limit: '7mb' });
   app.use((req: Request, res: Response, next) => {
     if (req.path === '/api/admin/settings') {
       next();
@@ -1099,14 +933,41 @@ async function startServer() {
     defaultJsonParser(req, res, next);
   });
 
+  // Healthcheck endpoint for Render & Supabase database connectivity verification
+  app.get('/api/health', async (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const health = await storage.checkHealth();
+    res.status(health.connected ? 200 : 503).json({
+      ok: health.connected,
+      service: 'royal-cup-poa-api',
+      environment: isProduction ? 'production' : 'development',
+      storage: health.storage,
+      databaseConnected: health.connected,
+      manualConfirmationOnly: true,
+      adminEnvConfigured: {
+        master: Boolean(process.env.ADMIN_MASTER_PASSWORD?.trim()),
+        manoella: Boolean(process.env.ADMIN_MANOELLA_PASSWORD?.trim()),
+        arthur: Boolean(process.env.ADMIN_ARTHUR_PASSWORD?.trim()),
+      },
+      timestamp: new Date().toISOString(),
+    });
+  });
+
   app.get('/api/admin/master-status', (_req: Request, res: Response) => {
     res.json({
       configured: isMasterConfigured(),
-      envManaged: isMasterEnvSet(),
+      envManaged: isProduction || isMasterEnvSet(),
     });
   });
 
   app.post('/api/admin/master-claim', (req: Request, res: Response) => {
+    if (isProduction) {
+      res.status(403).json({
+        error:
+          'Em produção, as senhas administrativas são gerenciadas exclusivamente pelas variáveis de ambiente do servidor.',
+      });
+      return;
+    }
     if (isMasterEnvSet() || isMasterConfigured()) {
       res.status(403).json({
         error: 'A senha mestre já está configurada.',
@@ -1164,11 +1025,18 @@ async function startServer() {
   app.get('/api/admin/status', (_req: Request, res: Response) => {
     res.json({
       configured: isSystemConfigured(),
-      envManaged: isAnyEnvPasswordSet(),
+      envManaged: isProduction || isAnyEnvPasswordSet(),
     });
   });
 
   app.post('/api/admin/claim', (req: Request, res: Response) => {
+    if (isProduction) {
+      res.status(403).json({
+        error:
+          'Em produção, as senhas administrativas são gerenciadas exclusivamente pelas variáveis de ambiente do servidor.',
+      });
+      return;
+    }
     if (!hasValidMasterToken(req)) {
       res.status(401).json({
         error: 'Valide a senha mestre antes de configurar os organizadores.',
@@ -1271,14 +1139,22 @@ async function startServer() {
   });
 
   app.post('/api/admin/logout', (req: Request, res: Response) => {
-    const token = extractBearerToken(req);
-    if (token) {
-      activeSessions.delete(hashToken(token));
+    const session = getAuthenticatedSession(req);
+    if (session) {
+      pruneRevokedSessions();
+      revokedSessionIds.set(session.jti, session.expiresAt);
     }
     res.json({ ok: true });
   });
 
   app.post('/api/admin/change-password', (req: Request, res: Response) => {
+    if (isProduction) {
+      res.status(403).json({
+        error:
+          'Em produção, as senhas administrativas são gerenciadas exclusivamente pelas variáveis de ambiente do servidor.',
+      });
+      return;
+    }
     const session = getAuthenticatedSession(req);
     if (!session) {
       res.status(401).json({ error: 'Sessão inválida ou expirada.' });
@@ -1294,7 +1170,7 @@ async function startServer() {
     if (process.env[org.envVar]?.trim()) {
       res.status(400).json({
         error:
-          'Esta senha é gerenciada pelas variáveis de ambiente (Settings → Secrets). Altere-a diretamente por lá.',
+          'Esta senha é gerenciada pelas variáveis de ambiente do servidor. Altere-a diretamente por lá.',
       });
       return;
     }
@@ -1323,243 +1199,269 @@ async function startServer() {
 
   // Public payment config (non-PII fee & official CNPJ receiving data)
   app.get('/api/payment/config', async (_req: Request, res: Response) => {
-    const cfg = getEffectivePaymentConfig();
-    const publicCfg = toPublicPaymentConfig(cfg);
-    const qrSvg = publicCfg.pixConfigured
-      ? renderPixQrSvgData(publicCfg.pixPayload)
-      : null;
-    const qrDataUrl = publicCfg.pixConfigured
-      ? await renderPixQrDataUrl(publicCfg.pixPayload)
-      : '';
-    res.setHeader('Cache-Control', 'no-store');
-    res.json({
-      ...publicCfg,
-      qrSvg,
-      qrDataUrl,
-    });
+    try {
+      const cfg = await getEffectivePaymentConfig();
+      const publicCfg = toPublicPaymentConfig(cfg);
+      const qrSvg = publicCfg.pixConfigured
+        ? renderPixQrSvgData(publicCfg.pixPayload)
+        : null;
+      const qrDataUrl = publicCfg.pixConfigured
+        ? await renderPixQrDataUrl(publicCfg.pixPayload)
+        : '';
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ...publicCfg,
+        qrSvg,
+        qrDataUrl,
+      });
+    } catch (err) {
+      handleStorageError(err, res);
+    }
   });
 
   // Public site contact & regulation settings (synced across organizers & visitors)
-  app.get('/api/settings', (_req: Request, res: Response) => {
-    res.json({ ok: true, settings: readSiteSettingsFile() });
+  app.get('/api/settings', async (_req: Request, res: Response) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const settings = await storage.readSiteSettings();
+      res.json({ ok: true, settings });
+    } catch (err) {
+      handleStorageError(err, res);
+    }
   });
 
   // Admin shared site settings update (both Manoella Mocelin and Arthur Staub have full edit access)
   app.put(
     '/api/admin/settings',
     express.json({ limit: '4mb' }),
-    (req: Request, res: Response) => {
+    async (req: Request, res: Response) => {
       const session = getAuthenticatedSession(req);
       if (!session) {
         res.status(401).json({ error: 'Sessão inválida ou expirada.' });
         return;
       }
 
-      const body = (req.body ?? {}) as {
-        section?: unknown;
-        whatsappNumber?: unknown;
-        instagramHandle?: unknown;
-        contactEmail?: unknown;
-        locationVenue?: unknown;
-        regulationTitle?: unknown;
-        regulationSummary?: unknown;
-        regulationPdfUrl?: unknown;
-        regulationPdfName?: unknown;
-        regulationPdfDataUrl?: unknown;
-        regulationArticles?: unknown;
-        kickoffIsoDate?: unknown;
-      };
+      try {
+        const body = (req.body ?? {}) as {
+          section?: unknown;
+          whatsappNumber?: unknown;
+          instagramHandle?: unknown;
+          contactEmail?: unknown;
+          locationVenue?: unknown;
+          regulationTitle?: unknown;
+          regulationSummary?: unknown;
+          regulationPdfUrl?: unknown;
+          regulationPdfName?: unknown;
+          regulationPdfDataUrl?: unknown;
+          regulationArticles?: unknown;
+          kickoffIsoDate?: unknown;
+        };
 
-      const current = readSiteSettingsFile();
-      const next: Partial<ServerSiteSettings> = { ...current };
-      const nowIso = new Date().toISOString();
-      const section = typeof body.section === 'string' ? body.section : 'all';
+        const current = await storage.readSiteSettings();
+        const next: Partial<ServerSiteSettings> = { ...current };
+        const nowIso = new Date().toISOString();
+        const section = typeof body.section === 'string' ? body.section : 'all';
 
-      if (section === 'kickoff' || section === 'all') {
-        const rawKickoff =
-          typeof body.kickoffIsoDate === 'string'
-            ? body.kickoffIsoDate.trim().slice(0, 40)
-            : '';
-        if (rawKickoff && Number.isNaN(new Date(rawKickoff).getTime())) {
-          res.status(400).json({ error: 'Data e hora de abertura inválidas.' });
-          return;
-        }
-        next.kickoffIsoDate = rawKickoff;
-        next.kickoffUpdatedAt = nowIso;
-        next.kickoffUpdatedBy = session.displayName;
-      }
-
-      if (section === 'contact' || section === 'all') {
-        if (typeof body.whatsappNumber === 'string') {
-          next.whatsappNumber = body.whatsappNumber.trim().slice(0, 40);
-        }
-        if (typeof body.instagramHandle === 'string') {
-          next.instagramHandle = body.instagramHandle.trim().slice(0, 120);
-        }
-        if (typeof body.contactEmail === 'string') {
-          const email = body.contactEmail.trim().slice(0, 120);
-          if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-            res.status(400).json({ error: 'Informe um e-mail oficial válido.' });
+        if (section === 'kickoff' || section === 'all') {
+          const rawKickoff =
+            typeof body.kickoffIsoDate === 'string'
+              ? body.kickoffIsoDate.trim().slice(0, 40)
+              : '';
+          if (rawKickoff && Number.isNaN(new Date(rawKickoff).getTime())) {
+            res.status(400).json({ error: 'Data e hora de abertura inválidas.' });
             return;
           }
-          next.contactEmail = email;
+          next.kickoffIsoDate = rawKickoff;
+          next.kickoffUpdatedAt = nowIso;
+          next.kickoffUpdatedBy = session.displayName;
         }
-        if (typeof body.locationVenue === 'string') {
-          next.locationVenue = body.locationVenue.trim().slice(0, 160);
-        }
-        next.contactUpdatedAt = nowIso;
-        next.contactUpdatedBy = session.displayName;
-      }
 
-      if (section === 'regulation' || section === 'all') {
-        if (typeof body.regulationTitle === 'string') {
-          next.regulationTitle =
-            body.regulationTitle.trim().slice(0, 140) ||
-            'Regulamento Oficial Royal Cup POA';
-        }
-        if (typeof body.regulationSummary === 'string') {
-          next.regulationSummary = body.regulationSummary.trim().slice(0, 3000);
-        }
-        if (typeof body.regulationPdfUrl === 'string') {
-          const pdfUrl = body.regulationPdfUrl.trim().slice(0, 500);
-          if (pdfUrl && !isSafeHttpsUrl(pdfUrl)) {
-            res.status(400).json({
-              error: 'O link do PDF externo deve começar com https://',
-            });
-            return;
+        if (section === 'contact' || section === 'all') {
+          if (typeof body.whatsappNumber === 'string') {
+            next.whatsappNumber = body.whatsappNumber.trim().slice(0, 40);
           }
-          next.regulationPdfUrl = pdfUrl;
-          if (pdfUrl) {
-            next.regulationPdfDataUrl = '';
-            next.regulationPdfName = '';
+          if (typeof body.instagramHandle === 'string') {
+            next.instagramHandle = body.instagramHandle.trim().slice(0, 120);
           }
-        }
-        if (typeof body.regulationPdfDataUrl === 'string') {
-          const dataUrl = body.regulationPdfDataUrl.trim();
-          if (!isSafePdfDataUrl(dataUrl)) {
-            res.status(400).json({
-              error: 'Envie apenas arquivos PDF válidos de até 2 MB.',
-            });
-            return;
+          if (typeof body.contactEmail === 'string') {
+            const email = body.contactEmail.trim().slice(0, 120);
+            if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+              res.status(400).json({ error: 'Informe um e-mail oficial válido.' });
+              return;
+            }
+            next.contactEmail = email;
           }
-          next.regulationPdfDataUrl = dataUrl;
-          if (dataUrl) {
-            next.regulationPdfUrl = '';
+          if (typeof body.locationVenue === 'string') {
+            next.locationVenue = body.locationVenue.trim().slice(0, 160);
           }
+          next.contactUpdatedAt = nowIso;
+          next.contactUpdatedBy = session.displayName;
         }
-        if (typeof body.regulationPdfName === 'string') {
-          next.regulationPdfName = body.regulationPdfName.trim().slice(0, 120);
-        }
-        if (Array.isArray(body.regulationArticles)) {
-          const cleaned: ServerRegulationArticle[] = [];
-          for (const raw of body.regulationArticles.slice(0, 80)) {
-            if (!raw || typeof raw !== 'object') continue;
-            const art = raw as {
-              id?: unknown;
-              title?: unknown;
-              content?: unknown;
-            };
-            const title = typeof art.title === 'string' ? art.title.trim().slice(0, 160) : '';
-            const content =
-              typeof art.content === 'string' ? art.content.trim().slice(0, 3000) : '';
-            if (!title || !content) continue;
-            const id =
-              typeof art.id === 'string' && art.id.trim()
-                ? art.id.trim().slice(0, 64)
-                : `art_${crypto.randomBytes(4).toString('hex')}`;
-            cleaned.push({ id, title, content });
-          }
-          next.regulationArticles = cleaned;
-        }
-        next.regulationUpdatedAt = nowIso;
-        next.regulationUpdatedBy = session.displayName;
-      }
 
-      writeSiteSettingsFile(next);
-      res.json({ ok: true, settings: next });
+        if (section === 'regulation' || section === 'all') {
+          if (typeof body.regulationTitle === 'string') {
+            next.regulationTitle =
+              body.regulationTitle.trim().slice(0, 140) ||
+              'Regulamento Oficial Royal Cup POA';
+          }
+          if (typeof body.regulationSummary === 'string') {
+            next.regulationSummary = body.regulationSummary.trim().slice(0, 3000);
+          }
+          if (typeof body.regulationPdfUrl === 'string') {
+            const pdfUrl = body.regulationPdfUrl.trim().slice(0, 500);
+            if (pdfUrl && !isSafeHttpsUrl(pdfUrl)) {
+              res.status(400).json({
+                error: 'O link do PDF externo deve começar com https://',
+              });
+              return;
+            }
+            next.regulationPdfUrl = pdfUrl;
+            if (pdfUrl) {
+              next.regulationPdfDataUrl = '';
+              next.regulationPdfName = '';
+            }
+          }
+          if (typeof body.regulationPdfDataUrl === 'string') {
+            const dataUrl = body.regulationPdfDataUrl.trim();
+            if (!isSafePdfDataUrl(dataUrl)) {
+              res.status(400).json({
+                error: 'Envie apenas arquivos PDF válidos de até 2 MB.',
+              });
+              return;
+            }
+            next.regulationPdfDataUrl = dataUrl;
+            if (dataUrl) {
+              next.regulationPdfUrl = '';
+            }
+          }
+          if (typeof body.regulationPdfName === 'string') {
+            next.regulationPdfName = body.regulationPdfName.trim().slice(0, 120);
+          }
+          if (Array.isArray(body.regulationArticles)) {
+            const cleaned: ServerRegulationArticle[] = [];
+            for (const raw of body.regulationArticles.slice(0, 80)) {
+              if (!raw || typeof raw !== 'object') continue;
+              const art = raw as {
+                id?: unknown;
+                title?: unknown;
+                content?: unknown;
+              };
+              const title = typeof art.title === 'string' ? art.title.trim().slice(0, 160) : '';
+              const content =
+                typeof art.content === 'string' ? art.content.trim().slice(0, 3000) : '';
+              if (!title || !content) continue;
+              const id =
+                typeof art.id === 'string' && art.id.trim()
+                  ? art.id.trim().slice(0, 64)
+                  : `art_${crypto.randomBytes(4).toString('hex')}`;
+              cleaned.push({ id, title, content });
+            }
+            next.regulationArticles = cleaned;
+          }
+          next.regulationUpdatedAt = nowIso;
+          next.regulationUpdatedBy = session.displayName;
+        }
+
+        await storage.writeSiteSettings(next);
+        res.json({ ok: true, settings: next });
+      } catch (err) {
+        handleStorageError(err, res);
+      }
     },
   );
 
   // Serves the official static Pix BR Code (no simulated expiration without a dynamic bank PSP)
   app.get('/api/payment/qrcode', async (_req: Request, res: Response) => {
-    res.setHeader('Cache-Control', 'no-store');
-    const cfg = getEffectivePaymentConfig();
-    const pixConfigured = Boolean(cfg.cnpjKey && isValidCnpjServer(cfg.cnpjKey));
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const cfg = await getEffectivePaymentConfig();
+      const pixConfigured = Boolean(cfg.cnpjKey && isValidCnpjServer(cfg.cnpjKey));
 
-    if (!pixConfigured) {
+      if (!pixConfigured) {
+        res.json({
+          pixConfigured: false,
+          pixMode: 'static',
+          pixPayload: '',
+          qrSvg: null,
+          qrDataUrl: '',
+          amountCents: cfg.feeCents,
+          cnpjFormatted: '',
+          merchantName: '',
+          merchantCity: cfg.merchantCity,
+          bankName: cfg.bankName || 'Nubank PJ',
+          bankIntegrationConfigured: isBankIntegrationConfigured(),
+          txId: '',
+        });
+        return;
+      }
+
+      const pixPayload = getStaticPixPayload(cfg);
+      const qrSvg = renderPixQrSvgData(pixPayload);
+      const qrDataUrl = await renderPixQrDataUrl(pixPayload);
+
       res.json({
-        pixConfigured: false,
+        pixConfigured: true,
         pixMode: 'static',
-        pixPayload: '',
-        qrSvg: null,
-        qrDataUrl: '',
+        pixPayload,
+        qrSvg,
+        qrDataUrl,
         amountCents: cfg.feeCents,
-        cnpjFormatted: '',
-        merchantName: '',
+        cnpjFormatted: formatCnpjServer(cfg.cnpjKey),
+        merchantName: cfg.merchantName,
         merchantCity: cfg.merchantCity,
         bankName: cfg.bankName || 'Nubank PJ',
         bankIntegrationConfigured: isBankIntegrationConfigured(),
-        txId: '',
+        txId: STATIC_PIX_TXID,
       });
-      return;
+    } catch (err) {
+      handleStorageError(err, res);
     }
-
-    const pixPayload = getStaticPixPayload(cfg);
-    const qrSvg = renderPixQrSvgData(pixPayload);
-    const qrDataUrl = await renderPixQrDataUrl(pixPayload);
-
-    res.json({
-      pixConfigured: true,
-      pixMode: 'static',
-      pixPayload,
-      qrSvg,
-      qrDataUrl,
-      amountCents: cfg.feeCents,
-      cnpjFormatted: formatCnpjServer(cfg.cnpjKey),
-      merchantName: cfg.merchantName,
-      merchantCity: cfg.merchantCity,
-      bankName: cfg.bankName || 'Nubank PJ',
-      bankIntegrationConfigured: isBankIntegrationConfigured(),
-      txId: STATIC_PIX_TXID,
-    });
   });
 
   // Real PNG binary endpoint for the official static Pix QR Code
   app.get('/api/payment/qrcode.png', async (_req: Request, res: Response) => {
-    res.setHeader('Cache-Control', 'no-store');
-    const cfg = getEffectivePaymentConfig();
-    const pixConfigured = Boolean(cfg.cnpjKey && isValidCnpjServer(cfg.cnpjKey));
-    const pixPayload = pixConfigured ? getStaticPixPayload(cfg) : '';
-    if (!pixConfigured || !pixPayload) {
-      res.status(404).end();
-      return;
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const cfg = await getEffectivePaymentConfig();
+      const pixConfigured = Boolean(cfg.cnpjKey && isValidCnpjServer(cfg.cnpjKey));
+      const pixPayload = pixConfigured ? getStaticPixPayload(cfg) : '';
+      if (!pixConfigured || !pixPayload) {
+        res.status(404).end();
+        return;
+      }
+      const pngBuffer = await renderPixQrBuffer(pixPayload);
+      if (!pngBuffer) {
+        res.status(500).end();
+        return;
+      }
+      res.setHeader('Content-Type', 'image/png');
+      res.send(pngBuffer);
+    } catch (err) {
+      handleStorageError(err, res);
     }
-    const pngBuffer = await renderPixQrBuffer(pixPayload);
-    if (!pngBuffer) {
-      res.status(500).end();
-      return;
-    }
-    res.setHeader('Content-Type', 'image/png');
-    res.send(pngBuffer);
   });
 
   // Admin payment CNPJ config (requires verified organizer session token)
-  app.get('/api/admin/payment-config', (req: Request, res: Response) => {
+  app.get('/api/admin/payment-config', async (req: Request, res: Response) => {
     const session = getAuthenticatedSession(req);
     if (!session) {
       res.status(401).json({ error: 'Sessão inválida ou expirada.' });
       return;
     }
-    const cfg = getEffectivePaymentConfig();
-    res.json({
-      ...toPublicPaymentConfig(cfg),
-      cnpjDigits: cfg.cnpjKey,
-      updatedAt: cfg.updatedAt,
-      updatedBy: cfg.updatedBy,
-    });
+    try {
+      const cfg = await getEffectivePaymentConfig();
+      res.json({
+        ...toPublicPaymentConfig(cfg),
+        cnpjDigits: cfg.cnpjKey,
+        updatedAt: cfg.updatedAt,
+        updatedBy: cfg.updatedBy,
+      });
+    } catch (err) {
+      handleStorageError(err, res);
+    }
   });
 
-  app.put('/api/admin/payment-config', (req: Request, res: Response) => {
+  app.put('/api/admin/payment-config', async (req: Request, res: Response) => {
     const session = getAuthenticatedSession(req);
     if (!session) {
       res.status(401).json({ error: 'Sessão inválida ou expirada.' });
@@ -1641,18 +1543,22 @@ async function startServer() {
       updatedBy: session.displayName,
     };
 
-    writePaymentConfigFile(nextConfig);
-    const effective = getEffectivePaymentConfig();
-    res.json({
-      ok: true,
-      config: {
-        ...toPublicPaymentConfig(effective),
-        debitCardEnabled: effective.debitCardEnabled,
-        cnpjDigits: effective.cnpjKey,
-        updatedAt: effective.updatedAt,
-        updatedBy: effective.updatedBy,
-      },
-    });
+    try {
+      await storage.writePaymentConfig(nextConfig);
+      const effective = await getEffectivePaymentConfig();
+      res.json({
+        ok: true,
+        config: {
+          ...toPublicPaymentConfig(effective),
+          debitCardEnabled: effective.debitCardEnabled,
+          cnpjDigits: effective.cnpjKey,
+          updatedAt: effective.updatedAt,
+          updatedBy: effective.updatedBy,
+        },
+      });
+    } catch (err) {
+      handleStorageError(err, res);
+    }
   });
 
   // Public privacy-safe athlete lookup for the permanent /pagamento route
@@ -1687,65 +1593,157 @@ async function startServer() {
       return;
     }
 
-    const list = readRegistrationsFile().filter((r) => r.status !== 'declined');
-    const found = rawRef
-      ? list.find((r) => r.paymentRef.toUpperCase() === rawRef)
-      : list.find(
-          (r) =>
-            normalizeName(r.fullName) === normFull &&
-            normalizeName(r.teamName) === normTeam,
-        );
+    try {
+      const allRegs = await storage.listRegistrations();
+      const list = allRegs.filter((r) => r.status !== 'declined');
+      const found = rawRef
+        ? list.find((r) => r.paymentRef.toUpperCase() === rawRef)
+        : list.find(
+            (r) =>
+              normalizeName(r.fullName) === normFull &&
+              normalizeName(r.teamName) === normTeam,
+          );
 
-    if (!found) {
-      res.status(404).json({
-        error:
-          'Inscrição não localizada. Confira os dados exatamente como informados no cadastro.',
+      if (!found) {
+        res.status(404).json({
+          error:
+            'Inscrição não localizada. Confira os dados exatamente como informados no cadastro.',
+        });
+        return;
+      }
+
+      const cfg = await getEffectivePaymentConfig();
+      const pixConfigured = Boolean(cfg.cnpjKey && isValidCnpjServer(cfg.cnpjKey));
+      const staticPayload = pixConfigured ? getStaticPixPayload(cfg) : '';
+      const qrSvg = staticPayload ? renderPixQrSvgData(staticPayload) : null;
+      const qrDataUrl = staticPayload ? await renderPixQrDataUrl(staticPayload) : '';
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ok: true,
+        payment: {
+          registrationId: found.id,
+          refCode: found.paymentRef,
+          athleteName: found.fullName,
+          teamName: found.teamName,
+          jerseyNumber: found.jerseyNumber,
+          registrationStatus: found.status,
+          amountCents: found.paymentAmountCents,
+          paymentStatus: found.paymentStatus,
+          statusCode: paymentStatusToApiCode(found.paymentStatus),
+          paymentNotifiedAt: found.paymentNotifiedAt,
+          paymentConfirmedAt: found.paymentConfirmedAt,
+          paymentTransactionId: found.paymentTransactionId,
+          paymentRejectedAt: found.paymentRejectedAt,
+          paymentRejectionReason: found.paymentRejectionReason,
+          hasReceipt: Boolean(found.hasReceipt || found.paymentReceiptStoredFile),
+          paymentReceiptOriginalName: found.paymentReceiptOriginalName,
+          paymentRecoveryRequested: Boolean(found.paymentRecoveryRequested),
+          paymentRecoveryRequestedAt: found.paymentRecoveryRequestedAt,
+          pixConfigured,
+          pixPayload: staticPayload,
+          qrSvg,
+          qrDataUrl,
+          cnpjFormatted: pixConfigured ? formatCnpjServer(cfg.cnpjKey) : '',
+          merchantName: pixConfigured ? cfg.merchantName : '',
+          merchantCity: cfg.merchantCity,
+          bankName: cfg.bankName || 'Nubank PJ',
+          debitCardEnabled: Boolean(cfg.debitCardEnabled && cfg.checkoutUrl),
+          checkoutUrl: cfg.checkoutUrl,
+          bankIntegrationConfigured: isBankIntegrationConfigured(),
+          createdAt: found.createdAt,
+        },
+      });
+    } catch (err) {
+      handleStorageError(err, res);
+    }
+  });
+
+  // Secure individual private tracking link lookup (/pagamento?inscricao=<id>&chave=<token>)
+  // Validates the cryptographic athlete token against paymentTokenHash (never leaks phone or age)
+  app.get('/api/payments/private-access', async (req: Request, res: Response) => {
+    if (!checkLookupRateLimit(req)) {
+      res.status(429).json({
+        error: 'Muitas consultas em sequência. Aguarde alguns minutos e tente novamente.',
       });
       return;
     }
 
-    const cfg = getEffectivePaymentConfig();
-    const pixConfigured = Boolean(cfg.cnpjKey && isValidCnpjServer(cfg.cnpjKey));
-    const staticPayload = pixConfigured ? getStaticPixPayload(cfg) : '';
-    const qrSvg = staticPayload ? renderPixQrSvgData(staticPayload) : null;
-    const qrDataUrl = staticPayload ? await renderPixQrDataUrl(staticPayload) : '';
+    const id = typeof req.query.id === 'string' ? req.query.id.trim() : '';
+    const token = typeof req.query.token === 'string' ? req.query.token.trim() : '';
 
-    res.json({
-      ok: true,
-      payment: {
-        registrationId: found.id,
-        refCode: found.paymentRef,
-        athleteName: found.fullName,
-        teamName: found.teamName,
-        jerseyNumber: found.jerseyNumber,
-        amountCents: found.paymentAmountCents,
-        paymentStatus: found.paymentStatus,
-        paymentNotifiedAt: found.paymentNotifiedAt,
-        paymentConfirmedAt: found.paymentConfirmedAt,
-        paymentTransactionId: found.paymentTransactionId,
-        paymentRejectedAt: found.paymentRejectedAt,
-        paymentRejectionReason: found.paymentRejectionReason,
-        hasReceipt: Boolean(found.paymentReceiptStoredFile),
-        paymentReceiptOriginalName: found.paymentReceiptOriginalName,
-        paymentRecoveryRequested: Boolean(found.paymentRecoveryRequested),
-        paymentRecoveryRequestedAt: found.paymentRecoveryRequestedAt,
-        pixConfigured,
-        pixPayload: staticPayload,
-        qrSvg,
-        qrDataUrl,
-        cnpjFormatted: pixConfigured ? formatCnpjServer(cfg.cnpjKey) : '',
-        merchantName: pixConfigured ? cfg.merchantName : '',
-        merchantCity: cfg.merchantCity,
-        bankName: cfg.bankName || 'Nubank PJ',
-        debitCardEnabled: Boolean(cfg.debitCardEnabled && cfg.checkoutUrl),
-        checkoutUrl: cfg.checkoutUrl,
-        bankIntegrationConfigured: isBankIntegrationConfigured(),
-        createdAt: found.createdAt,
-      },
-    });
+    if (!id || !token || token.length < 10) {
+      res.status(400).json({
+        error: 'Link privado de acompanhamento inválido ou incompleto.',
+      });
+      return;
+    }
+
+    try {
+      const found = await storage.findRegistrationById(id);
+      if (!found || found.status === 'declined') {
+        res.status(404).json({
+          error: 'Inscrição não encontrada para este link privado.',
+        });
+        return;
+      }
+
+      if (!verifyPaymentToken(token, found.paymentTokenHash)) {
+        res.status(401).json({
+          error: 'Chave privada inválida para esta inscrição.',
+        });
+        return;
+      }
+
+      const cfg = await getEffectivePaymentConfig();
+      const pixConfigured = Boolean(cfg.cnpjKey && isValidCnpjServer(cfg.cnpjKey));
+      const staticPayload = pixConfigured ? getStaticPixPayload(cfg) : '';
+      const qrSvg = staticPayload ? renderPixQrSvgData(staticPayload) : null;
+      const qrDataUrl = staticPayload ? await renderPixQrDataUrl(staticPayload) : '';
+
+      res.setHeader('Cache-Control', 'no-store, private');
+      res.json({
+        ok: true,
+        payment: {
+          registrationId: found.id,
+          paymentToken: token,
+          refCode: found.paymentRef,
+          athleteName: found.fullName,
+          teamName: found.teamName,
+          jerseyNumber: found.jerseyNumber,
+          registrationStatus: found.status,
+          amountCents: found.paymentAmountCents,
+          paymentStatus: found.paymentStatus,
+          statusCode: paymentStatusToApiCode(found.paymentStatus),
+          paymentNotifiedAt: found.paymentNotifiedAt,
+          paymentConfirmedAt: found.paymentConfirmedAt,
+          paymentTransactionId: found.paymentTransactionId,
+          paymentRejectedAt: found.paymentRejectedAt,
+          paymentRejectionReason: found.paymentRejectionReason,
+          hasReceipt: Boolean(found.hasReceipt || found.paymentReceiptStoredFile),
+          paymentReceiptOriginalName: found.paymentReceiptOriginalName,
+          paymentRecoveryRequested: Boolean(found.paymentRecoveryRequested),
+          paymentRecoveryRequestedAt: found.paymentRecoveryRequestedAt,
+          pixConfigured,
+          pixPayload: staticPayload,
+          qrSvg,
+          qrDataUrl,
+          cnpjFormatted: pixConfigured ? formatCnpjServer(cfg.cnpjKey) : '',
+          merchantName: pixConfigured ? cfg.merchantName : '',
+          merchantCity: cfg.merchantCity,
+          bankName: cfg.bankName || 'Nubank PJ',
+          debitCardEnabled: Boolean(cfg.debitCardEnabled && cfg.checkoutUrl),
+          checkoutUrl: cfg.checkoutUrl,
+          bankIntegrationConfigured: isBankIntegrationConfigured(),
+          createdAt: found.createdAt,
+        },
+      });
+    } catch (err) {
+      handleStorageError(err, res);
+    }
   });
 
-  // Public athlete registration endpoint (sends directly to organizers' server inbox & opens payment)
+  // Public athlete registration endpoint (sends directly to organizers' shared database & opens payment)
   app.post('/api/registrations', async (req: Request, res: Response) => {
     const body = (req.body ?? {}) as {
       fullName?: unknown;
@@ -1801,259 +1799,340 @@ async function startServer() {
       return;
     }
 
-    const existing = readRegistrationsFile();
-    const active = existing.filter((item) => item.status !== 'declined');
-    const normTeam = normalizeName(teamName);
-    const normAthlete = normalizeName(fullName);
+    try {
+      const existing = await storage.listRegistrations();
+      const active = existing.filter((item) => item.status !== 'declined');
+      const normTeam = normalizeName(teamName);
+      const normAthlete = normalizeName(fullName);
 
-    if (active.some((item) => onlyDigitsServer(item.phone) === phoneDigits)) {
-      res.status(409).json({
-        error: 'Já existe uma inscrição ativa vinculada a este número de celular.',
+      if (active.some((item) => onlyDigitsServer(item.phone) === phoneDigits)) {
+        res.status(409).json({
+          error: 'Já existe uma inscrição ativa vinculada a este número de celular.',
+        });
+        return;
+      }
+      if (
+        active.some(
+          (item) =>
+            normalizeName(item.fullName) === normAthlete &&
+            normalizeName(item.teamName) === normTeam,
+        )
+      ) {
+        res.status(409).json({
+          error: 'Este atleta já possui uma inscrição ativa nesta equipe.',
+        });
+        return;
+      }
+      if (
+        active.some(
+          (item) =>
+            normalizeName(item.teamName) === normTeam &&
+            item.jerseyNumber === jerseyNumber,
+        )
+      ) {
+        res.status(409).json({
+          error: `O número ${jerseyNumber} já está reservado por outro atleta na equipe "${teamName}".`,
+        });
+        return;
+      }
+
+      const paymentCfg = await getEffectivePaymentConfig();
+      const regId = `reg_${crypto.randomBytes(4).toString('hex')}`;
+      const refCode = `RC${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+      const paymentToken = crypto.randomBytes(18).toString('base64url');
+      const createdAt = new Date().toISOString();
+
+      const entry: ServerAthleteRegistration = {
+        id: regId,
+        fullName,
+        age,
+        phone: phoneRaw,
+        jerseyNumber,
+        teamName,
+        teamId: `team_${normTeam.replace(/[^a-z0-9]/g, '_').slice(0, 24)}`,
+        status: 'pending',
+        acceptedRegulation,
+        acceptedPrivacy,
+        goals: 0,
+        createdAt,
+        paymentStatus: 'awaiting_payment',
+        paymentAmountCents: paymentCfg.feeCents,
+        paymentRef: refCode,
+        paymentTokenHash: sha256Hex(paymentToken),
+        hasReceipt: false,
+      };
+
+      await storage.insertRegistration(entry);
+
+      const pixConfigured = Boolean(
+        paymentCfg.cnpjKey && isValidCnpjServer(paymentCfg.cnpjKey),
+      );
+      const pixPayload = pixConfigured ? getStaticPixPayload(paymentCfg) : '';
+      const qrSvg = pixPayload ? renderPixQrSvgData(pixPayload) : null;
+      const qrDataUrl = pixPayload ? await renderPixQrDataUrl(pixPayload) : '';
+
+      res.status(201).json({
+        ok: true,
+        registration: {
+          id: entry.id,
+          teamName: entry.teamName,
+          jerseyNumber: entry.jerseyNumber,
+          status: entry.status,
+          paymentStatus: entry.paymentStatus,
+          statusCode: paymentStatusToApiCode(entry.paymentStatus),
+          paymentAmountCents: entry.paymentAmountCents,
+          paymentRef: entry.paymentRef,
+          createdAt: entry.createdAt,
+        },
+        payment: {
+          registrationId: entry.id,
+          paymentToken,
+          refCode,
+          amountCents: entry.paymentAmountCents,
+          paymentStatus: entry.paymentStatus,
+          statusCode: paymentStatusToApiCode(entry.paymentStatus),
+          pixConfigured,
+          pixPayload,
+          qrSvg,
+          qrDataUrl,
+          cnpjFormatted: pixConfigured ? formatCnpjServer(paymentCfg.cnpjKey) : '',
+          merchantName: pixConfigured ? paymentCfg.merchantName : '',
+          merchantCity: paymentCfg.merchantCity,
+          bankName: paymentCfg.bankName || 'Nubank PJ',
+          debitCardEnabled: Boolean(
+            paymentCfg.debitCardEnabled && paymentCfg.checkoutUrl,
+          ),
+          checkoutUrl: paymentCfg.checkoutUrl,
+          bankIntegrationConfigured: isBankIntegrationConfigured(),
+        },
       });
-      return;
+    } catch (err) {
+      handleStorageError(err, res);
     }
-    if (
-      active.some(
-        (item) =>
-          normalizeName(item.fullName) === normAthlete &&
-          normalizeName(item.teamName) === normTeam,
-      )
-    ) {
-      res.status(409).json({
-        error: 'Este atleta já possui uma inscrição ativa nesta equipe.',
-      });
-      return;
-    }
-    if (
-      active.some(
-        (item) =>
-          normalizeName(item.teamName) === normTeam &&
-          item.jerseyNumber === jerseyNumber,
-      )
-    ) {
-      res.status(409).json({
-        error: `O número ${jerseyNumber} já está reservado por outro atleta na equipe "${teamName}".`,
-      });
-      return;
-    }
-
-    const paymentCfg = getEffectivePaymentConfig();
-    const regId = `reg_${crypto.randomBytes(4).toString('hex')}`;
-    const refCode = `RC${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
-    const paymentToken = crypto.randomBytes(18).toString('base64url');
-    const createdAt = new Date().toISOString();
-
-    const entry: ServerAthleteRegistration = {
-      id: regId,
-      fullName,
-      age,
-      phone: phoneRaw,
-      jerseyNumber,
-      teamName,
-      teamId: `team_${normTeam.replace(/[^a-z0-9]/g, '_').slice(0, 24)}`,
-      status: 'pending',
-      acceptedRegulation,
-      acceptedPrivacy,
-      goals: 0,
-      createdAt,
-      paymentStatus: 'awaiting_payment',
-      paymentAmountCents: paymentCfg.feeCents,
-      paymentRef: refCode,
-      paymentTokenHash: hashToken(paymentToken),
-    };
-
-    writeRegistrationsFile([entry, ...existing]);
-
-    const pixConfigured = Boolean(
-      paymentCfg.cnpjKey && isValidCnpjServer(paymentCfg.cnpjKey),
-    );
-    const pixPayload = pixConfigured ? getStaticPixPayload(paymentCfg) : '';
-    const qrSvg = pixPayload ? renderPixQrSvgData(pixPayload) : null;
-    const qrDataUrl = pixPayload ? await renderPixQrDataUrl(pixPayload) : '';
-
-    res.status(201).json({
-      ok: true,
-      registration: {
-        id: entry.id,
-        teamName: entry.teamName,
-        jerseyNumber: entry.jerseyNumber,
-        status: entry.status,
-        paymentStatus: entry.paymentStatus,
-        paymentAmountCents: entry.paymentAmountCents,
-        paymentRef: entry.paymentRef,
-        createdAt: entry.createdAt,
-      },
-      payment: {
-        registrationId: entry.id,
-        paymentToken,
-        refCode,
-        amountCents: entry.paymentAmountCents,
-        paymentStatus: entry.paymentStatus,
-        pixConfigured,
-        pixPayload,
-        qrSvg,
-        qrDataUrl,
-        cnpjFormatted: pixConfigured ? formatCnpjServer(paymentCfg.cnpjKey) : '',
-        merchantName: pixConfigured ? paymentCfg.merchantName : '',
-        merchantCity: paymentCfg.merchantCity,
-        bankName: paymentCfg.bankName || 'Nubank PJ',
-        debitCardEnabled: Boolean(
-          paymentCfg.debitCardEnabled && paymentCfg.checkoutUrl,
-        ),
-        checkoutUrl: paymentCfg.checkoutUrl,
-        bankIntegrationConfigured: isBankIntegrationConfigured(),
-      },
-    });
   });
 
-  // Athlete notifies organizers that payment was made (NEVER marks as paid directly)
-  app.post('/api/payments/:id/notify', (req: Request, res: Response) => {
+  // Athlete clicks "Já realizei o pagamento" -> saves AGUARDANDO_CONFERENCIA (NEVER marks as paid)
+  const formatCpfServer = (raw: string): string => {
+    const digits = raw.replace(/\D/g, '').slice(0, 11);
+    if (digits.length !== 11) return digits;
+    return `${digits.slice(0, 3)}.${digits.slice(3, 6)}.${digits.slice(6, 9)}-${digits.slice(9, 11)}`;
+  };
+
+  const isValidCpfServer = (raw: string): boolean => {
+    const digits = raw.replace(/\D/g, '');
+    if (digits.length !== 11) return false;
+    if (/^(\d)\1{10}$/.test(digits)) return false;
+    let sum = 0;
+    for (let i = 0; i < 9; i += 1) {
+      sum += Number(digits[i]) * (10 - i);
+    }
+    let check1 = (sum * 10) % 11;
+    if (check1 === 10) check1 = 0;
+    if (check1 !== Number(digits[9])) return false;
+    sum = 0;
+    for (let i = 0; i < 10; i += 1) {
+      sum += Number(digits[i]) * (11 - i);
+    }
+    let check2 = (sum * 10) % 11;
+    if (check2 === 10) check2 = 0;
+    return check2 === Number(digits[10]);
+  };
+
+  // Authorizes via private paymentToken OR exact normalized (refCode + fullName + teamName)
+  app.post('/api/payments/:id/notify', async (req: Request, res: Response) => {
+    if (!checkLookupRateLimit(req)) {
+      res.status(429).json({
+        error: 'Muitas solicitações em sequência. Aguarde alguns minutos e tente novamente.',
+      });
+      return;
+    }
+
     const id = req.params.id;
     const body = (req.body ?? {}) as {
       paymentToken?: unknown;
+      refCode?: unknown;
+      fullName?: unknown;
+      teamName?: unknown;
       payerName?: unknown;
+      payerCpf?: unknown;
       receiptRef?: unknown;
       payerBank?: unknown;
       receiptFile?: unknown;
     };
-    const token =
-      typeof body.paymentToken === 'string' ? body.paymentToken.trim() : '';
-    if (!token || token.length < 10) {
-      res.status(401).json({ error: 'Token de pagamento inválido.' });
-      return;
-    }
 
-    const existing = readRegistrationsFile();
-    const index = existing.findIndex((item) => item.id === id);
-    if (index === -1) {
-      res.status(404).json({ error: 'Inscrição não encontrada.' });
-      return;
-    }
+    try {
+      const existing = await storage.listRegistrations();
+      const current = existing.find((item) => item.id === id);
+      if (!current) {
+        res.status(404).json({ error: 'Inscrição não encontrada.' });
+        return;
+      }
 
-    const current = existing[index];
-    if (
-      !current.paymentTokenHash ||
-      !timingSafeHexEqual(hashToken(token), current.paymentTokenHash)
-    ) {
-      res.status(401).json({ error: 'Não autorizado para atualizar este pagamento.' });
-      return;
-    }
+      const token =
+        typeof body.paymentToken === 'string' ? body.paymentToken.trim() : '';
+      const tokenAuthorized = verifyPaymentToken(token, current.paymentTokenHash);
 
-    if (current.paymentStatus === 'paid') {
-      res.json({
-        ok: true,
-        paymentStatus: 'paid',
-        paymentConfirmedAt: current.paymentConfirmedAt || null,
-        paymentTransactionId: current.paymentTransactionId || null,
-      });
-      return;
-    }
+      const reqRef =
+        typeof body.refCode === 'string'
+          ? body.refCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '')
+          : '';
+      const reqFull =
+        typeof body.fullName === 'string' ? normalizeName(body.fullName) : '';
+      const reqTeam =
+        typeof body.teamName === 'string' ? normalizeName(body.teamName) : '';
 
-    const payerName =
-      typeof body.payerName === 'string' ? body.payerName.trim().slice(0, 80) : '';
-    const receiptRef =
-      typeof body.receiptRef === 'string' ? body.receiptRef.trim().slice(0, 80) : '';
-    const payerBank =
-      typeof body.payerBank === 'string' ? body.payerBank.trim().slice(0, 60) : '';
+      const identityAuthorized =
+        Boolean(reqRef && reqFull && reqTeam) &&
+        current.paymentRef.toUpperCase() === reqRef &&
+        normalizeName(current.fullName) === reqFull &&
+        normalizeName(current.teamName) === reqTeam;
 
-    if (payerName.length < 3) {
-      res.status(400).json({
-        error: 'Informe o nome do titular que efetuou o Pix.',
-      });
-      return;
-    }
-    if (payerBank.length < 2) {
-      res.status(400).json({
-        error: 'Informe através de qual banco o pagamento foi realizado.',
-      });
-      return;
-    }
-
-    const { receipt, error: receiptError } = parseAndValidateReceiptFile(
-      body.receiptFile,
-    );
-    if (receiptError) {
-      res.status(400).json({ error: receiptError });
-      return;
-    }
-
-    // Optional transaction/E2E reference: block reusing a confirmed transaction ID from another athlete
-    if (receiptRef && !/\s/.test(receiptRef) && receiptRef.length >= 10) {
-      const duplicateOwner = findDuplicateTransactionOwner(existing, receiptRef, id);
-      if (duplicateOwner) {
-        res.status(409).json({
-          error:
-            'Este identificador de transação já foi utilizado para confirmar outra inscrição.',
+      if (!tokenAuthorized && !identityAuthorized) {
+        res.status(401).json({
+          error: 'Não autorizado para atualizar este pagamento. Consulte sua inscrição novamente.',
         });
         return;
       }
-    }
 
-    let storedFile = current.paymentReceiptStoredFile;
-    let originalName = current.paymentReceiptOriginalName;
-    let receiptMime = current.paymentReceiptMime;
-    let uploadedAt = current.paymentReceiptUploadedAt;
-    const now = new Date().toISOString();
-
-    if (receipt) {
-      const nextStoredFile = saveValidatedReceiptFile(receipt);
-      if (storedFile && storedFile !== nextStoredFile) {
-        removeStoredReceiptFile(storedFile);
+      if (current.paymentStatus === 'paid') {
+        res.status(409).json({
+          error: 'Este pagamento já foi confirmado pela administração.',
+        });
+        return;
       }
-      storedFile = nextStoredFile;
-      originalName = receipt.originalName;
-      receiptMime = receipt.mime;
-      uploadedAt = now;
+
+      // Prevent duplicate receipt submissions while a receipt is already awaiting manual review
+      if (current.paymentStatus === 'under_review' && current.hasReceipt) {
+        res.status(409).json({
+          error:
+            'Seu comprovante já foi enviado e está pendente de conferência pela organização. Não é necessário enviar novamente.',
+        });
+        return;
+      }
+
+      const payerName =
+        typeof body.payerName === 'string' ? body.payerName.trim().slice(0, 80) : '';
+      const rawCpf =
+        typeof body.payerCpf === 'string' ? body.payerCpf.trim().slice(0, 20) : '';
+      const receiptRef =
+        typeof body.receiptRef === 'string' ? body.receiptRef.trim().slice(0, 80) : '';
+      const payerBank =
+        typeof body.payerBank === 'string' ? body.payerBank.trim().slice(0, 60) : '';
+
+      if (payerName.length < 3) {
+        res.status(400).json({
+          error: 'Informe o nome completo do titular do Pix (obrigatório).',
+        });
+        return;
+      }
+
+      if (!isValidCpfServer(rawCpf)) {
+        res.status(400).json({
+          error: 'Informe um CPF válido do titular do Pix (obrigatório).',
+        });
+        return;
+      }
+      const formattedCpf = formatCpfServer(rawCpf);
+
+      if (payerBank.length < 2) {
+        res.status(400).json({
+          error: 'Informe o banco utilizado para o pagamento (obrigatório).',
+        });
+        return;
+      }
+
+      const { receipt, error: receiptError } = parseAndValidateReceiptFile(
+        body.receiptFile,
+      );
+      if (receiptError) {
+        res.status(400).json({ error: receiptError });
+        return;
+      }
+      if (!receipt) {
+        res.status(400).json({
+          error:
+            'É obrigatório anexar o comprovante Pix (JPG, PNG, WEBP ou PDF de até 4 MB).',
+        });
+        return;
+      }
+
+      // Optional transaction/E2E reference: block reusing a confirmed transaction ID from another athlete
+      if (receiptRef && !/\s/.test(receiptRef) && receiptRef.length >= 10) {
+        const duplicateOwner = findDuplicateTransactionOwner(existing, receiptRef, id);
+        if (duplicateOwner) {
+          res.status(409).json({
+            error:
+              'Este identificador de transação já foi utilizado para confirmar outra inscrição.',
+          });
+          return;
+        }
+      }
+
+      const now = new Date().toISOString();
+      const nextStoredFile = await storage.saveReceipt(
+        id,
+        receipt,
+        current.paymentReceiptStoredFile,
+      );
+
+      const storedRefValue = receiptRef
+        ? `CPF: ${formattedCpf} · Ref.: ${receiptRef}`
+        : `CPF: ${formattedCpf}`;
+
+      const updated: ServerAthleteRegistration = {
+        ...current,
+        paymentStatus: 'under_review',
+        paymentPayerName: payerName,
+        paymentReceiptRef: storedRefValue,
+        paymentPayerBank: payerBank,
+        paymentNotifiedAt: now,
+        paymentRejectedAt: undefined,
+        paymentRejectedBy: undefined,
+        paymentRejectionReason: undefined,
+        hasReceipt: true,
+        paymentReceiptStoredFile: nextStoredFile,
+        paymentReceiptOriginalName: receipt.originalName,
+        paymentReceiptMime: receipt.mime,
+        paymentReceiptUploadedAt: now,
+        paymentHistory: appendPaymentHistory(current.paymentHistory, {
+          action: 'notified',
+          at: now,
+          actor: payerName,
+          amountCents: current.paymentAmountCents,
+          transactionId:
+            receiptRef && !/\s/.test(receiptRef) && receiptRef.length >= 10
+              ? normalizeTransactionIdServer(receiptRef)
+              : undefined,
+          note: [
+            `CPF: ${formattedCpf}`,
+            `Banco: ${payerBank}`,
+            receiptRef ? `Ref./E2E: ${receiptRef}` : '',
+            `Comprovante anexado: ${receipt.originalName}`,
+          ]
+            .filter(Boolean)
+            .join(' · '),
+        }),
+      };
+      await storage.updateRegistration(updated);
+
+      res.json({
+        ok: true,
+        paymentStatus: 'under_review',
+        statusCode: 'AGUARDANDO_CONFERENCIA',
+        paymentNotifiedAt: now,
+        hasReceipt: true,
+        paymentReceiptOriginalName: receipt.originalName,
+        bankIntegrationConfigured: false,
+      });
+    } catch (err) {
+      handleStorageError(err, res);
     }
-
-    existing[index] = {
-      ...current,
-      paymentStatus: 'under_review',
-      paymentPayerName: payerName,
-      paymentReceiptRef: receiptRef || current.paymentReceiptRef || undefined,
-      paymentPayerBank: payerBank,
-      paymentNotifiedAt: now,
-      paymentRejectedAt: undefined,
-      paymentRejectedBy: undefined,
-      paymentRejectionReason: undefined,
-      paymentReceiptStoredFile: storedFile,
-      paymentReceiptOriginalName: originalName,
-      paymentReceiptMime: receiptMime,
-      paymentReceiptUploadedAt: uploadedAt,
-      paymentHistory: appendPaymentHistory(current.paymentHistory, {
-        action: 'notified',
-        at: now,
-        actor: payerName,
-        amountCents: current.paymentAmountCents,
-        transactionId:
-          receiptRef && !/\s/.test(receiptRef) && receiptRef.length >= 10
-            ? normalizeTransactionIdServer(receiptRef)
-            : undefined,
-        note: [
-          `Banco: ${payerBank}`,
-          receiptRef ? `Ref.: ${receiptRef}` : '',
-          receipt ? `Comprovante anexado: ${receipt.originalName}` : '',
-        ]
-          .filter(Boolean)
-          .join(' · '),
-      }),
-    };
-    writeRegistrationsFile(existing);
-
-    res.json({
-      ok: true,
-      paymentStatus: 'under_review',
-      paymentNotifiedAt: now,
-      hasReceipt: Boolean(storedFile),
-      paymentReceiptOriginalName: originalName || null,
-      bankIntegrationConfigured: isBankIntegrationConfigured(),
-    });
   });
 
   // Payment recovery endpoint: athlete reports missing payment & optionally attaches private receipt
   // Works either with paymentToken OR exact normalized match of (fullName + teamName + refCode)
   // NEVER marks the registration as paid automatically!
-  app.post('/api/payments/:id/recovery', (req: Request, res: Response) => {
+  app.post('/api/payments/:id/recovery', async (req: Request, res: Response) => {
     if (!checkLookupRateLimit(req)) {
       res.status(429).json({
         error: 'Muitas solicitações em sequência. Aguarde alguns minutos e tente novamente.',
@@ -2074,356 +2153,325 @@ async function startServer() {
       receiptFile?: unknown;
     };
 
-    const existing = readRegistrationsFile();
-    const index = existing.findIndex((item) => item.id === id);
-    if (index === -1) {
-      res.status(404).json({ error: 'Inscrição não encontrada.' });
-      return;
-    }
+    try {
+      const existing = await storage.listRegistrations();
+      const current = existing.find((item) => item.id === id);
+      if (!current) {
+        res.status(404).json({ error: 'Inscrição não encontrada.' });
+        return;
+      }
 
-    const current = existing[index];
-    const token =
-      typeof body.paymentToken === 'string' ? body.paymentToken.trim() : '';
-    const tokenAuthorized =
-      token.length >= 10 &&
-      Boolean(current.paymentTokenHash) &&
-      timingSafeHexEqual(hashToken(token), current.paymentTokenHash);
+      const token =
+        typeof body.paymentToken === 'string' ? body.paymentToken.trim() : '';
+      const tokenAuthorized = verifyPaymentToken(token, current.paymentTokenHash);
 
-    const reqRef =
-      typeof body.refCode === 'string'
-        ? body.refCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '')
-        : '';
-    const reqFull =
-      typeof body.fullName === 'string' ? normalizeName(body.fullName) : '';
-    const reqTeam =
-      typeof body.teamName === 'string' ? normalizeName(body.teamName) : '';
+      const reqRef =
+        typeof body.refCode === 'string'
+          ? body.refCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '')
+          : '';
+      const reqFull =
+        typeof body.fullName === 'string' ? normalizeName(body.fullName) : '';
+      const reqTeam =
+        typeof body.teamName === 'string' ? normalizeName(body.teamName) : '';
 
-    const identityAuthorized =
-      Boolean(reqRef && reqFull && reqTeam) &&
-      current.paymentRef.toUpperCase() === reqRef &&
-      normalizeName(current.fullName) === reqFull &&
-      normalizeName(current.teamName) === reqTeam;
+      const identityAuthorized =
+        Boolean(reqRef && reqFull && reqTeam) &&
+        current.paymentRef.toUpperCase() === reqRef &&
+        normalizeName(current.fullName) === reqFull &&
+        normalizeName(current.teamName) === reqTeam;
 
-    if (!tokenAuthorized && !identityAuthorized) {
-      res.status(401).json({
-        error: 'Não foi possível validar sua inscrição. Localize seu cadastro novamente.',
-      });
-      return;
-    }
-
-    if (current.paymentStatus === 'paid') {
-      res.json({
-        ok: true,
-        paymentStatus: 'paid',
-        paymentConfirmedAt: current.paymentConfirmedAt || null,
-        paymentTransactionId: current.paymentTransactionId || null,
-      });
-      return;
-    }
-
-    const payerName =
-      typeof body.payerName === 'string' ? body.payerName.trim().slice(0, 80) : '';
-    const payerBank =
-      typeof body.payerBank === 'string' ? body.payerBank.trim().slice(0, 60) : '';
-    const endToEndId = normalizeTransactionIdServer(body.endToEndId);
-    const note =
-      typeof body.note === 'string' ? body.note.trim().slice(0, 300) : '';
-
-    const { receipt, error: receiptError } = parseAndValidateReceiptFile(
-      body.receiptFile,
-    );
-    if (receiptError) {
-      res.status(400).json({ error: receiptError });
-      return;
-    }
-
-    if (!endToEndId && !note && !receipt) {
-      res.status(400).json({
-        error:
-          'Informe o EndToEnd ID, descreva o pagamento ou anexe o comprovante Pix para análise.',
-      });
-      return;
-    }
-
-    if (endToEndId) {
-      const duplicateOwner = findDuplicateTransactionOwner(existing, endToEndId, id);
-      if (duplicateOwner) {
-        res.status(409).json({
-          error:
-            'Este EndToEnd ID já foi utilizado para confirmar outra inscrição.',
+      if (!tokenAuthorized && !identityAuthorized) {
+        res.status(401).json({
+          error: 'Não foi possível validar sua inscrição. Localize seu cadastro novamente.',
         });
         return;
       }
-    }
 
-    const now = new Date().toISOString();
-    let storedFile = current.paymentReceiptStoredFile;
-    let originalName = current.paymentReceiptOriginalName;
-    let receiptMime = current.paymentReceiptMime;
-    let uploadedAt = current.paymentReceiptUploadedAt;
-
-    if (receipt) {
-      const nextStoredFile = saveValidatedReceiptFile(receipt);
-      if (storedFile && storedFile !== nextStoredFile) {
-        removeStoredReceiptFile(storedFile);
+      if (current.paymentStatus === 'paid') {
+        res.status(409).json({
+          error: 'Este pagamento já foi confirmado pela administração.',
+        });
+        return;
       }
-      storedFile = nextStoredFile;
-      originalName = receipt.originalName;
-      receiptMime = receipt.mime;
-      uploadedAt = now;
+
+      if (current.paymentStatus === 'under_review' && current.hasReceipt) {
+        res.status(409).json({
+          error:
+            'Seu comprovante já foi enviado e está pendente de conferência pela organização. Não é necessário enviar novamente.',
+        });
+        return;
+      }
+
+      const payerName =
+        typeof body.payerName === 'string' ? body.payerName.trim().slice(0, 80) : '';
+      const payerBank =
+        typeof body.payerBank === 'string' ? body.payerBank.trim().slice(0, 60) : '';
+      const endToEndId = normalizeTransactionIdServer(body.endToEndId);
+      const note =
+        typeof body.note === 'string' ? body.note.trim().slice(0, 300) : '';
+
+      if (payerName.length < 3) {
+        res.status(400).json({
+          error: 'Informe o nome completo do titular do Pix (obrigatório).',
+        });
+        return;
+      }
+
+      if (payerBank.length < 2) {
+        res.status(400).json({
+          error: 'Informe o banco utilizado para o pagamento (obrigatório).',
+        });
+        return;
+      }
+
+      const { receipt, error: receiptError } = parseAndValidateReceiptFile(
+        body.receiptFile,
+      );
+      if (receiptError) {
+        res.status(400).json({ error: receiptError });
+        return;
+      }
+
+      if (!receipt) {
+        res.status(400).json({
+          error:
+            'É obrigatório anexar o comprovante Pix (JPG, PNG, WEBP ou PDF de até 4 MB) para reenviar a solicitação.',
+        });
+        return;
+      }
+
+      if (endToEndId) {
+        const duplicateOwner = findDuplicateTransactionOwner(existing, endToEndId, id);
+        if (duplicateOwner) {
+          res.status(409).json({
+            error:
+              'Este EndToEnd ID já foi utilizado para confirmar outra inscrição.',
+          });
+          return;
+        }
+      }
+
+      const now = new Date().toISOString();
+      const nextStoredFile = await storage.saveReceipt(
+        id,
+        receipt,
+        current.paymentReceiptStoredFile,
+      );
+
+      const updated: ServerAthleteRegistration = {
+        ...current,
+        paymentStatus: 'under_review',
+        paymentPayerName: payerName,
+        paymentPayerBank: payerBank,
+        paymentReceiptRef: endToEndId || current.paymentReceiptRef || undefined,
+        paymentNotifiedAt: now,
+        paymentRejectedAt: undefined,
+        paymentRejectedBy: undefined,
+        paymentRejectionReason: undefined,
+        hasReceipt: true,
+        paymentReceiptStoredFile: nextStoredFile,
+        paymentReceiptOriginalName: receipt.originalName,
+        paymentReceiptMime: receipt.mime,
+        paymentReceiptUploadedAt: now,
+        paymentRecoveryRequested: true,
+        paymentRecoveryRequestedAt: now,
+        paymentRecoveryNote:
+          note || current.paymentRecoveryNote || 'Reenvio de comprovante para conferência manual.',
+        paymentHistory: appendPaymentHistory(current.paymentHistory, {
+          action: 'recovery_requested',
+          at: now,
+          actor: payerName,
+          amountCents: current.paymentAmountCents,
+          transactionId: endToEndId || undefined,
+          note: [
+            'Reenvio de comprovante / Recuperação',
+            `Banco: ${payerBank}`,
+            `Comprovante: ${receipt.originalName}`,
+            note,
+          ]
+            .filter(Boolean)
+            .join(' · ')
+            .slice(0, 240),
+        }),
+      };
+      await storage.updateRegistration(updated);
+
+      res.json({
+        ok: true,
+        paymentStatus: 'under_review',
+        statusCode: 'AGUARDANDO_CONFERENCIA',
+        paymentNotifiedAt: now,
+        paymentRecoveryRequested: true,
+        paymentRecoveryRequestedAt: now,
+        hasReceipt: true,
+        paymentReceiptOriginalName: receipt.originalName,
+        bankIntegrationConfigured: false,
+      });
+    } catch (err) {
+      handleStorageError(err, res);
     }
-
-    existing[index] = {
-      ...current,
-      paymentStatus: 'under_review',
-      paymentPayerName: payerName || current.paymentPayerName || undefined,
-      paymentPayerBank: payerBank || current.paymentPayerBank || undefined,
-      paymentReceiptRef: endToEndId || current.paymentReceiptRef || undefined,
-      paymentNotifiedAt: current.paymentNotifiedAt || now,
-      paymentRejectedAt: undefined,
-      paymentRejectedBy: undefined,
-      paymentRejectionReason: undefined,
-      paymentReceiptStoredFile: storedFile,
-      paymentReceiptOriginalName: originalName,
-      paymentReceiptMime: receiptMime,
-      paymentReceiptUploadedAt: uploadedAt,
-      paymentRecoveryRequested: true,
-      paymentRecoveryRequestedAt: now,
-      paymentRecoveryNote:
-        note || current.paymentRecoveryNote || 'Atleta informou pagamento não localizado.',
-      paymentHistory: appendPaymentHistory(current.paymentHistory, {
-        action: 'recovery_requested',
-        at: now,
-        actor: payerName || current.fullName,
-        amountCents: current.paymentAmountCents,
-        transactionId: endToEndId || undefined,
-        note: [
-          'Pagamento não localizado / Recuperação',
-          payerBank ? `Banco: ${payerBank}` : '',
-          receipt ? `Comprovante: ${receipt.originalName}` : '',
-          note,
-        ]
-          .filter(Boolean)
-          .join(' · ')
-          .slice(0, 240),
-      }),
-    };
-    writeRegistrationsFile(existing);
-
-    res.json({
-      ok: true,
-      paymentStatus: 'under_review',
-      paymentNotifiedAt: existing[index].paymentNotifiedAt,
-      paymentRecoveryRequested: true,
-      paymentRecoveryRequestedAt: now,
-      hasReceipt: Boolean(storedFile),
-      paymentReceiptOriginalName: originalName || null,
-      bankIntegrationConfigured: isBankIntegrationConfigured(),
-    });
   });
 
-  // Live non-PII payment status check (polled by /pagamento while waiting)
-  app.get('/api/payments/:id/status', (req: Request, res: Response) => {
+  // Live non-PII payment status check (polled every 10s by /pagamento across devices)
+  // Requires matching ref code or private athlete token to protect individual consultation
+  app.get('/api/payments/:id/status', async (req: Request, res: Response) => {
     const id = req.params.id;
     const refQuery =
       typeof req.query.ref === 'string'
         ? req.query.ref.trim().toUpperCase().replace(/[^A-Z0-9]/g, '')
         : '';
+    const tokenQuery =
+      typeof req.query.token === 'string' ? req.query.token.trim() : '';
 
-    const list = readRegistrationsFile();
-    const found = list.find(
-      (item) =>
-        item.id === id &&
-        (!refQuery || item.paymentRef.toUpperCase() === refQuery),
-    );
-    if (!found) {
-      res.status(404).json({ error: 'Inscrição não encontrada.' });
+    if (!refQuery && !tokenQuery) {
+      res.status(401).json({ error: 'Credencial de consulta obrigatória.' });
       return;
     }
 
-    res.json({
-      ok: true,
-      paymentStatus: found.paymentStatus,
-      registrationStatus: found.status,
-      paymentNotifiedAt: found.paymentNotifiedAt || null,
-      paymentConfirmedAt: found.paymentConfirmedAt || null,
-      paymentTransactionId: found.paymentTransactionId || null,
-      paymentRejectedAt: found.paymentRejectedAt || null,
-      paymentRejectionReason: found.paymentRejectionReason || null,
-      hasReceipt: Boolean(found.paymentReceiptStoredFile),
-      paymentReceiptOriginalName: found.paymentReceiptOriginalName || null,
-      paymentRecoveryRequested: Boolean(found.paymentRecoveryRequested),
-      paymentRecoveryRequestedAt: found.paymentRecoveryRequestedAt || null,
-      bankIntegrationConfigured: isBankIntegrationConfigured(),
-    });
-  });
+    try {
+      const found = await storage.findRegistrationById(id);
+      if (!found || found.status === 'declined') {
+        res.status(404).json({ error: 'Inscrição não encontrada.' });
+        return;
+      }
 
-  // Real-time payment webhook for compatible bank/PSP gateways (Efí, Mercado Pago, Asaas, etc.)
-  // Disabled (503) until PAYMENT_WEBHOOK_SECRET is configured in server environment variables.
-  app.post('/api/payments/webhook', (req: Request, res: Response) => {
-    const secret = process.env.PAYMENT_WEBHOOK_SECRET?.trim() || '';
-    if (!secret) {
-      res.status(503).json({
-        error: 'Webhook bancário não configurado neste servidor.',
-      });
-      return;
-    }
-
-    const headerSecret = req.headers['x-webhook-secret'];
-    if (
-      typeof headerSecret !== 'string' ||
-      !timingSafeStringEqual(headerSecret.trim(), secret)
-    ) {
-      res.status(401).json({ error: 'Assinatura do webhook inválida.' });
-      return;
-    }
-
-    const body = (req.body ?? {}) as {
-      refCode?: unknown;
-      registrationId?: unknown;
-      status?: unknown;
-      transactionId?: unknown;
-      endToEndId?: unknown;
-      txId?: unknown;
-      txid?: unknown;
-      amountCents?: unknown;
-      amount?: unknown;
-    };
-    const isPaidEvent =
-      body.status === 'paid' ||
-      body.status === 'confirmed' ||
-      body.status === 'approved' ||
-      body.status === 'CONCLUIDA';
-    if (!isPaidEvent) {
-      res.json({ ok: true, ignored: true });
-      return;
-    }
-
-    const refCode =
-      typeof body.refCode === 'string'
-        ? body.refCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '')
-        : '';
-    const regId =
-      typeof body.registrationId === 'string' ? body.registrationId.trim() : '';
-
-    if (!refCode && !regId) {
-      res.status(400).json({ error: 'Informe refCode ou registrationId.' });
-      return;
-    }
-
-    const incomingTxId = normalizeTransactionIdServer(
-      body.transactionId ?? body.endToEndId ?? body.txId ?? body.txid,
-    );
-
-    const existing = readRegistrationsFile();
-    const index = existing.findIndex(
-      (item) =>
-        (regId && item.id === regId) ||
-        (refCode && item.paymentRef.toUpperCase() === refCode),
-    );
-    if (index === -1) {
-      res.status(404).json({ error: 'Inscrição não localizada.' });
-      return;
-    }
-
-    const current = existing[index];
-
-    // Verify paid amount matches required fee when provided by the bank/PSP payload
-    const reportedCents =
-      typeof body.amountCents === 'number' && Number.isFinite(body.amountCents)
-        ? Math.round(body.amountCents)
-        : typeof body.amount === 'number' && Number.isFinite(body.amount)
-          ? Math.round(body.amount * 100)
-          : null;
-    if (reportedCents !== null && reportedCents < current.paymentAmountCents) {
-      res.status(400).json({
-        error: 'Valor recebido inferior à taxa obrigatória de inscrição.',
-      });
-      return;
-    }
-
-    // Prevent reusing the same transaction ID across different athletes
-    if (incomingTxId) {
-      const duplicateOwner = findDuplicateTransactionOwner(
-        existing,
-        incomingTxId,
-        current.id,
+      const tokenAuthorized = tokenQuery
+        ? verifyPaymentToken(tokenQuery, found.paymentTokenHash)
+        : false;
+      const refAuthorized = Boolean(
+        refQuery && found.paymentRef.toUpperCase() === refQuery,
       );
-      if (duplicateOwner) {
-        res.status(409).json({
-          error: 'Transação já vinculada a outra inscrição.',
-        });
-        return;
-      }
-    }
 
-    // Idempotent replay when already confirmed for the same athlete
-    if (current.paymentStatus === 'paid') {
-      if (
-        incomingTxId &&
-        current.paymentTransactionId &&
-        normalizeTransactionIdServer(current.paymentTransactionId) !== incomingTxId
-      ) {
-        res.status(409).json({
-          error: 'Inscrição já confirmada com outra transação.',
-        });
+      if (!tokenAuthorized && !refAuthorized) {
+        res.status(401).json({ error: 'Não autorizado para consultar esta inscrição.' });
         return;
       }
+
+      res.setHeader('Cache-Control', 'no-store, private');
       res.json({
         ok: true,
-        alreadyConfirmed: true,
-        paymentStatus: 'paid',
-        paymentTransactionId: current.paymentTransactionId || null,
+        paymentStatus: found.paymentStatus,
+        statusCode: paymentStatusToApiCode(found.paymentStatus),
+        registrationStatus: found.status,
+        paymentNotifiedAt: found.paymentNotifiedAt || null,
+        paymentConfirmedAt: found.paymentConfirmedAt || null,
+        paymentTransactionId: found.paymentTransactionId || null,
+        paymentRejectedAt: found.paymentRejectedAt || null,
+        paymentRejectionReason: found.paymentRejectionReason || null,
+        hasReceipt: Boolean(found.hasReceipt || found.paymentReceiptStoredFile),
+        paymentReceiptOriginalName: found.paymentReceiptOriginalName || null,
+        paymentRecoveryRequested: Boolean(found.paymentRecoveryRequested),
+        paymentRecoveryRequestedAt: found.paymentRecoveryRequestedAt || null,
+        bankIntegrationConfigured: false,
+      });
+    } catch (err) {
+      handleStorageError(err, res);
+    }
+  });
+
+  // Exclusive confirmation verification endpoint: ONLY succeeds if DB has paymentStatus === 'paid' and status === 'approved'
+  app.get('/api/payments/:id/confirmation', async (req: Request, res: Response) => {
+    if (!checkLookupRateLimit(req)) {
+      res.status(429).json({
+        error: 'Muitas consultas em sequência. Aguarde alguns minutos e tente novamente.',
       });
       return;
     }
 
-    const now = new Date().toISOString();
-    const txId =
-      incomingTxId ||
-      `WHK-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+    const id = req.params.id;
+    const refQuery =
+      typeof req.query.ref === 'string'
+        ? req.query.ref.trim().toUpperCase().replace(/[^A-Z0-9]/g, '')
+        : '';
+    const tokenQuery =
+      typeof req.query.token === 'string' ? req.query.token.trim() : '';
 
-    existing[index] = {
-      ...current,
-      status: current.status === 'pending' ? 'approved' : current.status,
-      paymentStatus: 'paid',
-      paymentConfirmedAt: now,
-      paymentConfirmedBy: 'Confirmação automática (Banco/PSP)',
-      paymentTransactionId: txId,
-      paymentRejectedAt: undefined,
-      paymentRejectedBy: undefined,
-      paymentRejectionReason: undefined,
-      paymentHistory: appendPaymentHistory(current.paymentHistory, {
-        action: 'webhook_confirmed',
-        at: now,
-        actor: 'Integração Bancária (PSP)',
-        amountCents: reportedCents ?? current.paymentAmountCents,
-        transactionId: txId,
-        note: 'Pagamento confirmado automaticamente via webhook autenticado.',
-      }),
-    };
-    writeRegistrationsFile(existing);
-    res.json({
-      ok: true,
-      paymentStatus: 'paid',
-      paymentConfirmedAt: now,
-      paymentTransactionId: txId,
+    if (!refQuery && !tokenQuery) {
+      res.status(401).json({ error: 'Link de confirmação inválido ou incompleto.' });
+      return;
+    }
+
+    try {
+      const found = await storage.findRegistrationById(id);
+      if (!found || found.status === 'declined') {
+        res.status(404).json({ error: 'Inscrição não encontrada.' });
+        return;
+      }
+
+      const tokenAuthorized = tokenQuery
+        ? verifyPaymentToken(tokenQuery, found.paymentTokenHash)
+        : false;
+      const refAuthorized = Boolean(
+        refQuery && found.paymentRef.toUpperCase() === refQuery,
+      );
+
+      if (!tokenAuthorized && !refAuthorized) {
+        res.status(401).json({ error: 'Acesso não autorizado a esta confirmação.' });
+        return;
+      }
+
+      if (found.paymentStatus !== 'paid' || found.status !== 'approved') {
+        res.status(403).json({
+          ok: false,
+          error:
+            'Esta inscrição ainda não possui pagamento aprovado pela administração no banco de dados.',
+          paymentStatus: found.paymentStatus,
+          registrationStatus: found.status,
+        });
+        return;
+      }
+
+      res.setHeader('Cache-Control', 'no-store, private');
+      res.json({
+        ok: true,
+        confirmation: {
+          registrationId: found.id,
+          paymentToken: tokenAuthorized ? tokenQuery : undefined,
+          refCode: found.paymentRef,
+          athleteName: found.fullName,
+          teamName: found.teamName,
+          jerseyNumber: found.jerseyNumber,
+          championship: 'Royal Cup POA',
+          amountCents: found.paymentAmountCents,
+          paymentStatus: 'paid',
+          registrationStatus: 'approved',
+          paymentConfirmedAt: found.paymentConfirmedAt || null,
+          paymentTransactionId: found.paymentTransactionId || null,
+        },
+      });
+    } catch (err) {
+      handleStorageError(err, res);
+    }
+  });
+
+  // Automatic bank confirmation is intentionally disabled in this version.
+  // All Pix payments remain awaiting manual review until approved by an authorized admin.
+  app.post('/api/payments/webhook', (_req: Request, res: Response) => {
+    res.status(503).json({
+      error:
+        'Confirmação bancária automática desativada. Os pagamentos Pix são confirmados manualmente pelo painel administrativo.',
     });
   });
 
   // Organizer-only registrations list (requires verified Bearer token)
-  app.get('/api/admin/registrations', (req: Request, res: Response) => {
+  app.get('/api/admin/registrations', async (req: Request, res: Response) => {
     const session = getAuthenticatedSession(req);
     if (!session) {
       res.status(401).json({ error: 'Sessão inválida ou expirada.' });
       return;
     }
-    res.json({
-      registrations: readRegistrationsFile().map(sanitizeRegistrationForAdmin),
-    });
+    try {
+      res.setHeader('Cache-Control', 'no-store, private');
+      const items = await storage.listRegistrations();
+      res.json({
+        registrations: items.map(sanitizeRegistrationForAdmin),
+      });
+    } catch (err) {
+      handleStorageError(err, res);
+    }
   });
 
-  app.put('/api/admin/registrations/:id', (req: Request, res: Response) => {
+  app.put('/api/admin/registrations/:id', async (req: Request, res: Response) => {
     const session = getAuthenticatedSession(req);
     if (!session) {
       res.status(401).json({ error: 'Sessão inválida ou expirada.' });
@@ -2431,204 +2479,217 @@ async function startServer() {
     }
     const id = req.params.id;
     const body = (req.body ?? {}) as Partial<ServerAthleteRegistration> & {
-      paymentAction?: 'confirm' | 'reject';
+      paymentAction?: 'confirm' | 'reject' | 'not_found';
       transactionId?: unknown;
       rejectionReason?: unknown;
     };
-    const existing = readRegistrationsFile();
-    const index = existing.findIndex((item) => item.id === id);
-    if (index === -1) {
-      res.status(404).json({ error: 'Inscrição não encontrada.' });
-      return;
-    }
-    const current = existing[index];
-    const now = new Date().toISOString();
 
-    const nextGoals =
-      typeof body.goals === 'number' && Number.isFinite(body.goals) && body.goals >= 0
-        ? Math.floor(body.goals)
-        : current.goals;
-
-    // Dedicated reject action
-    if (body.paymentAction === 'reject') {
-      if (current.paymentStatus === 'paid') {
-        res.status(409).json({
-          error: 'Este pagamento já foi confirmado e não pode ser rejeitado.',
-        });
+    try {
+      const existing = await storage.listRegistrations();
+      const current = existing.find((item) => item.id === id);
+      if (!current) {
+        res.status(404).json({ error: 'Inscrição não encontrada.' });
         return;
       }
-      const reason =
-        typeof body.rejectionReason === 'string'
-          ? body.rejectionReason.trim().slice(0, 160)
-          : '';
-      existing[index] = {
-        ...current,
-        goals: nextGoals,
-        paymentStatus: 'awaiting_payment',
-        paymentConfirmedAt: undefined,
-        paymentConfirmedBy: undefined,
-        paymentRejectedAt: now,
-        paymentRejectedBy: session.displayName,
-        paymentRejectionReason:
-          reason || 'Pagamento não localizado no extrato bancário.',
-        paymentHistory: appendPaymentHistory(current.paymentHistory, {
-          action: 'rejected',
-          at: now,
-          actor: session.displayName,
-          amountCents: current.paymentAmountCents,
-          note:
-            reason || 'Pagamento não localizado no extrato bancário.',
-        }),
-      };
-      writeRegistrationsFile(existing);
-      res.json({
-        ok: true,
-        registration: sanitizeRegistrationForAdmin(existing[index]),
-      });
-      return;
-    }
+      const now = new Date().toISOString();
 
-    const nextStatus =
-      body.status === 'pending' ||
-      body.status === 'approved' ||
-      body.status === 'declined'
-        ? body.status
-        : current.status;
+      const nextGoals =
+        typeof body.goals === 'number' && Number.isFinite(body.goals) && body.goals >= 0
+          ? Math.floor(body.goals)
+          : current.goals;
 
-    const isConfirmAction =
-      body.paymentAction === 'confirm' || body.paymentStatus === 'paid';
-
-    if (isConfirmAction) {
-      const providedTxId = normalizeTransactionIdServer(
-        body.transactionId ?? body.paymentTransactionId,
-      );
-      if (providedTxId) {
-        const duplicateOwner = findDuplicateTransactionOwner(
-          existing,
-          providedTxId,
-          id,
-        );
-        if (duplicateOwner) {
+      // Dedicated "Pagamento não localizado" / reject action
+      if (body.paymentAction === 'reject' || body.paymentAction === 'not_found') {
+        if (current.paymentStatus === 'paid') {
           res.status(409).json({
-            error: `O ID de transação "${providedTxId}" já está vinculado à inscrição de ${duplicateOwner.fullName} (${duplicateOwner.teamName}).`,
+            error: 'Este pagamento já foi confirmado e não pode ser marcado como não localizado.',
           });
           return;
         }
-      }
-
-      const txId =
-        providedTxId ||
-        current.paymentTransactionId ||
-        generateUniqueManualTransactionId(existing);
-
-      // Final duplicate safety check
-      const collision = findDuplicateTransactionOwner(existing, txId, id);
-      if (collision) {
-        res.status(409).json({
-          error: `O ID de transação "${txId}" já está em uso em outra inscrição.`,
+        const reason =
+          typeof body.rejectionReason === 'string'
+            ? body.rejectionReason.trim().slice(0, 160)
+            : '';
+        const updated: ServerAthleteRegistration = {
+          ...current,
+          goals: nextGoals,
+          paymentStatus: 'not_found',
+          paymentConfirmedAt: undefined,
+          paymentConfirmedBy: undefined,
+          paymentRejectedAt: now,
+          paymentRejectedBy: session.displayName,
+          paymentRejectionReason:
+            reason ||
+            'Pagamento não localizado no extrato bancário. Entre em contato com a organização pelo WhatsApp.',
+          paymentHistory: appendPaymentHistory(current.paymentHistory, {
+            action: 'rejected',
+            at: now,
+            actor: session.displayName,
+            amountCents: current.paymentAmountCents,
+            note:
+              reason ||
+              'Pagamento não localizado no extrato bancário pela administração.',
+          }),
+        };
+        await storage.updateRegistration(updated);
+        res.json({
+          ok: true,
+          statusCode: paymentStatusToApiCode(updated.paymentStatus),
+          registration: sanitizeRegistrationForAdmin(updated),
         });
         return;
       }
 
-      const wasAlreadyPaid = current.paymentStatus === 'paid';
-      const promotedStatus =
-        body.status === undefined && nextStatus === 'pending'
-          ? 'approved'
-          : nextStatus;
+      const nextStatus =
+        body.status === 'pending' ||
+        body.status === 'approved' ||
+        body.status === 'declined'
+          ? body.status
+          : current.status;
 
-      existing[index] = {
+      const isConfirmAction =
+        body.paymentAction === 'confirm' || body.paymentStatus === 'paid';
+
+      if (isConfirmAction) {
+        const providedTxId = normalizeTransactionIdServer(
+          body.transactionId ?? body.paymentTransactionId,
+        );
+        if (providedTxId) {
+          const duplicateOwner = findDuplicateTransactionOwner(
+            existing,
+            providedTxId,
+            id,
+          );
+          if (duplicateOwner) {
+            res.status(409).json({
+              error: `O ID de transação "${providedTxId}" já está vinculado à inscrição de ${duplicateOwner.fullName} (${duplicateOwner.teamName}).`,
+            });
+            return;
+          }
+        }
+
+        const txId =
+          providedTxId ||
+          current.paymentTransactionId ||
+          generateUniqueManualTransactionId(existing);
+
+        // Final duplicate safety check
+        const collision = findDuplicateTransactionOwner(existing, txId, id);
+        if (collision) {
+          res.status(409).json({
+            error: `O ID de transação "${txId}" já está em uso em outra inscrição.`,
+          });
+          return;
+        }
+
+        const wasAlreadyPaid = current.paymentStatus === 'paid';
+        const promotedStatus =
+          body.status === undefined && nextStatus === 'pending'
+            ? 'approved'
+            : nextStatus;
+
+        const updated: ServerAthleteRegistration = {
+          ...current,
+          status: promotedStatus,
+          goals: nextGoals,
+          paymentStatus: 'paid',
+          paymentConfirmedAt: current.paymentConfirmedAt || now,
+          paymentConfirmedBy: current.paymentConfirmedBy || session.displayName,
+          paymentTransactionId: txId,
+          paymentRejectedAt: undefined,
+          paymentRejectedBy: undefined,
+          paymentRejectionReason: undefined,
+          paymentRecoveryRequested: false,
+          paymentHistory: wasAlreadyPaid
+            ? current.paymentHistory
+            : appendPaymentHistory(current.paymentHistory, {
+                action: 'confirmed',
+                at: now,
+                actor: session.displayName,
+                amountCents: current.paymentAmountCents,
+                transactionId: txId,
+                note: providedTxId
+                  ? 'Conferência manual concluída com ID da transação.'
+                  : 'Conferência manual concluída no extrato bancário.',
+              }),
+        };
+        await storage.updateRegistration(updated);
+        res.json({
+          ok: true,
+          registration: sanitizeRegistrationForAdmin(updated),
+        });
+        return;
+      }
+
+      const nextPaymentStatus: PaymentStatusServer =
+        body.paymentStatus === 'awaiting_payment' ||
+        body.paymentStatus === 'under_review' ||
+        body.paymentStatus === 'not_found'
+          ? body.paymentStatus
+          : current.paymentStatus;
+
+      const updated: ServerAthleteRegistration = {
         ...current,
-        status: promotedStatus,
+        status: nextStatus,
         goals: nextGoals,
-        paymentStatus: 'paid',
-        paymentConfirmedAt: current.paymentConfirmedAt || now,
-        paymentConfirmedBy: current.paymentConfirmedBy || session.displayName,
-        paymentTransactionId: txId,
-        paymentRejectedAt: undefined,
-        paymentRejectedBy: undefined,
-        paymentRejectionReason: undefined,
-        paymentRecoveryRequested: false,
-        paymentHistory: wasAlreadyPaid
-          ? current.paymentHistory
-          : appendPaymentHistory(current.paymentHistory, {
-              action: 'confirmed',
-              at: now,
-              actor: session.displayName,
-              amountCents: current.paymentAmountCents,
-              transactionId: txId,
-              note: providedTxId
-                ? 'Conferência manual concluída com ID da transação.'
-                : 'Conferência manual concluída no extrato bancário.',
-            }),
+        paymentStatus: nextPaymentStatus,
       };
-      writeRegistrationsFile(existing);
+      await storage.updateRegistration(updated);
       res.json({
         ok: true,
-        registration: sanitizeRegistrationForAdmin(existing[index]),
+        statusCode: paymentStatusToApiCode(updated.paymentStatus),
+        registration: sanitizeRegistrationForAdmin(updated),
       });
-      return;
+    } catch (err) {
+      handleStorageError(err, res);
     }
-
-    const nextPaymentStatus: PaymentStatusServer =
-      body.paymentStatus === 'awaiting_payment' ||
-      body.paymentStatus === 'under_review'
-        ? body.paymentStatus
-        : current.paymentStatus;
-
-    existing[index] = {
-      ...current,
-      status: nextStatus,
-      goals: nextGoals,
-      paymentStatus: nextPaymentStatus,
-    };
-    writeRegistrationsFile(existing);
-    res.json({
-      ok: true,
-      registration: sanitizeRegistrationForAdmin(existing[index]),
-    });
   });
 
   // Organizer-only private receipt viewer/download (never exposed publicly)
-  app.get('/api/admin/registrations/:id/receipt', (req: Request, res: Response) => {
+  app.get('/api/admin/registrations/:id/receipt', async (req: Request, res: Response) => {
     const session = getAuthenticatedSession(req);
     if (!session) {
       res.status(401).json({ error: 'Sessão inválida ou expirada.' });
       return;
     }
     const id = req.params.id;
-    const found = readRegistrationsFile().find((item) => item.id === id);
-    if (!found || !found.paymentReceiptStoredFile) {
-      res.status(404).json({ error: 'Comprovante não encontrado para esta inscrição.' });
-      return;
-    }
-    const resolved = resolveConfinedReceiptPath(found.paymentReceiptStoredFile);
-    if (!resolved || !fs.existsSync(resolved)) {
-      res.status(404).json({ error: 'Arquivo do comprovante não localizado no servidor.' });
-      return;
-    }
-    const safeMime =
-      found.paymentReceiptMime === 'image/jpeg' ||
-      found.paymentReceiptMime === 'image/png' ||
-      found.paymentReceiptMime === 'image/webp' ||
-      found.paymentReceiptMime === 'application/pdf'
-        ? found.paymentReceiptMime
-        : 'application/octet-stream';
-    const downloadName = sanitizeReceiptDisplayName(
-      found.paymentReceiptOriginalName || 'comprovante',
-    ).replace(/[^a-zA-Z0-9._-]/g, '_');
+    try {
+      const found = await storage.findRegistrationById(id);
+      if (!found || (!found.hasReceipt && !found.paymentReceiptStoredFile)) {
+        res.status(404).json({ error: 'Comprovante não encontrado para esta inscrição.' });
+        return;
+      }
+      const loaded = await storage.loadReceipt(found);
+      if (!loaded) {
+        res.status(404).json({ error: 'Arquivo do comprovante não localizado no servidor.' });
+        return;
+      }
+      const safeMime =
+        loaded.mime === 'image/jpeg' ||
+        loaded.mime === 'image/png' ||
+        loaded.mime === 'image/webp' ||
+        loaded.mime === 'application/pdf'
+          ? loaded.mime
+          : 'application/octet-stream';
+      const downloadName = sanitizeReceiptDisplayName(
+        loaded.originalName || found.paymentReceiptOriginalName || 'comprovante',
+      ).replace(/[^a-zA-Z0-9._-]/g, '_');
 
-    res.setHeader('Content-Type', safeMime);
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Cache-Control', 'no-store, private');
-    res.setHeader(
-      'Content-Disposition',
-      `inline; filename="${downloadName}"`,
-    );
-    res.sendFile(resolved);
+      res.setHeader('Content-Type', safeMime);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'no-store, private');
+      res.setHeader(
+        'Content-Disposition',
+        `inline; filename="${downloadName}"`,
+      );
+      res.send(loaded.buffer);
+    } catch (err) {
+      handleStorageError(err, res);
+    }
   });
 
   // Organizer-only manual linking of an identified Nubank PJ bank credit to an existing registration
-  app.post('/api/admin/payments/manual-link', (req: Request, res: Response) => {
+  app.post('/api/admin/payments/manual-link', async (req: Request, res: Response) => {
     const session = getAuthenticatedSession(req);
     if (!session) {
       res.status(401).json({ error: 'Sessão inválida ou expirada.' });
@@ -2666,106 +2727,107 @@ async function startServer() {
       return;
     }
 
-    const existing = readRegistrationsFile();
-    const index = existing.findIndex((item) => item.id === regId);
-    if (index === -1) {
-      res.status(404).json({ error: 'Inscrição não encontrada.' });
-      return;
-    }
-
-    const current = existing[index];
-    const duplicateOwner = findDuplicateTransactionOwner(existing, txId, current.id);
-    if (duplicateOwner) {
-      res.status(409).json({
-        error: `O EndToEnd ID "${txId}" já está vinculado à inscrição de ${duplicateOwner.fullName} (${duplicateOwner.teamName}).`,
-      });
-      return;
-    }
-
-    if (
-      current.paymentStatus === 'paid' &&
-      current.paymentTransactionId &&
-      normalizeTransactionIdServer(current.paymentTransactionId) !== txId
-    ) {
-      res.status(409).json({
-        error: `Esta inscrição já está confirmada com outra transação (${current.paymentTransactionId}).`,
-      });
-      return;
-    }
-
-    let paidAtIso = new Date().toISOString();
-    if (typeof body.paidAt === 'string' && body.paidAt.trim()) {
-      const parsed = new Date(body.paidAt.trim());
-      if (!Number.isNaN(parsed.getTime())) {
-        paidAtIso = parsed.toISOString();
+    try {
+      const existing = await storage.listRegistrations();
+      const current = existing.find((item) => item.id === regId);
+      if (!current) {
+        res.status(404).json({ error: 'Inscrição não encontrada.' });
+        return;
       }
-    }
-    const now = new Date().toISOString();
 
-    existing[index] = {
-      ...current,
-      status:
-        confirmNow && current.status === 'pending' ? 'approved' : current.status,
-      paymentStatus: confirmNow ? 'paid' : 'under_review',
-      paymentPayerName: payerName || current.paymentPayerName || undefined,
-      paymentPayerBank: payerBank || current.paymentPayerBank || undefined,
-      paymentReceiptRef: txId,
-      paymentTransactionId: txId,
-      paymentNotifiedAt: current.paymentNotifiedAt || paidAtIso,
-      paymentConfirmedAt: confirmNow
-        ? paidAtIso
-        : current.paymentConfirmedAt,
-      paymentConfirmedBy: confirmNow
-        ? session.displayName
-        : current.paymentConfirmedBy,
-      paymentRejectedAt: undefined,
-      paymentRejectedBy: undefined,
-      paymentRejectionReason: undefined,
-      paymentRecoveryRequested: confirmNow
-        ? false
-        : current.paymentRecoveryRequested,
-      paymentLinkedManually: true,
-      paymentHistory: appendPaymentHistory(current.paymentHistory, {
-        action: 'manual_linked',
-        at: now,
-        actor: session.displayName,
-        amountCents: current.paymentAmountCents,
-        transactionId: txId,
-        note: [
-          confirmNow
-            ? 'Pagamento vinculado e confirmado após conferência bancária'
-            : 'Pagamento vinculado para conferência',
-          payerName ? `Pagador: ${payerName}` : '',
-          payerBank ? `Banco: ${payerBank}` : '',
-          note,
-        ]
-          .filter(Boolean)
-          .join(' · ')
-          .slice(0, 240),
-      }),
-    };
-    writeRegistrationsFile(existing);
-    res.json({
-      ok: true,
-      registration: sanitizeRegistrationForAdmin(existing[index]),
-    });
+      const duplicateOwner = findDuplicateTransactionOwner(existing, txId, current.id);
+      if (duplicateOwner) {
+        res.status(409).json({
+          error: `O EndToEnd ID "${txId}" já está vinculado à inscrição de ${duplicateOwner.fullName} (${duplicateOwner.teamName}).`,
+        });
+        return;
+      }
+
+      if (
+        current.paymentStatus === 'paid' &&
+        current.paymentTransactionId &&
+        normalizeTransactionIdServer(current.paymentTransactionId) !== txId
+      ) {
+        res.status(409).json({
+          error: `Esta inscrição já está confirmada com outra transação (${current.paymentTransactionId}).`,
+        });
+        return;
+      }
+
+      let paidAtIso = new Date().toISOString();
+      if (typeof body.paidAt === 'string' && body.paidAt.trim()) {
+        const parsed = new Date(body.paidAt.trim());
+        if (!Number.isNaN(parsed.getTime())) {
+          paidAtIso = parsed.toISOString();
+        }
+      }
+      const now = new Date().toISOString();
+
+      const updated: ServerAthleteRegistration = {
+        ...current,
+        status:
+          confirmNow && current.status === 'pending' ? 'approved' : current.status,
+        paymentStatus: confirmNow ? 'paid' : 'under_review',
+        paymentPayerName: payerName || current.paymentPayerName || undefined,
+        paymentPayerBank: payerBank || current.paymentPayerBank || undefined,
+        paymentReceiptRef: txId,
+        paymentTransactionId: txId,
+        paymentNotifiedAt: current.paymentNotifiedAt || paidAtIso,
+        paymentConfirmedAt: confirmNow
+          ? paidAtIso
+          : current.paymentConfirmedAt,
+        paymentConfirmedBy: confirmNow
+          ? session.displayName
+          : current.paymentConfirmedBy,
+        paymentRejectedAt: undefined,
+        paymentRejectedBy: undefined,
+        paymentRejectionReason: undefined,
+        paymentRecoveryRequested: confirmNow
+          ? false
+          : current.paymentRecoveryRequested,
+        paymentLinkedManually: true,
+        paymentHistory: appendPaymentHistory(current.paymentHistory, {
+          action: 'manual_linked',
+          at: now,
+          actor: session.displayName,
+          amountCents: current.paymentAmountCents,
+          transactionId: txId,
+          note: [
+            confirmNow
+              ? 'Pagamento vinculado e confirmado após conferência bancária'
+              : 'Pagamento vinculado para conferência',
+            payerName ? `Pagador: ${payerName}` : '',
+            payerBank ? `Banco: ${payerBank}` : '',
+            note,
+          ]
+            .filter(Boolean)
+            .join(' · ')
+            .slice(0, 240),
+        }),
+      };
+      await storage.updateRegistration(updated);
+      res.json({
+        ok: true,
+        registration: sanitizeRegistrationForAdmin(updated),
+      });
+    } catch (err) {
+      handleStorageError(err, res);
+    }
   });
 
-  app.delete('/api/admin/registrations/:id', (req: Request, res: Response) => {
+  app.delete('/api/admin/registrations/:id', async (req: Request, res: Response) => {
     const session = getAuthenticatedSession(req);
     if (!session) {
       res.status(401).json({ error: 'Sessão inválida ou expirada.' });
       return;
     }
     const id = req.params.id;
-    const existing = readRegistrationsFile();
-    const target = existing.find((item) => item.id === id);
-    if (target?.paymentReceiptStoredFile) {
-      removeStoredReceiptFile(target.paymentReceiptStoredFile);
+    try {
+      await storage.deleteRegistrationById(id);
+      res.json({ ok: true });
+    } catch (err) {
+      handleStorageError(err, res);
     }
-    const next = existing.filter((item) => item.id !== id);
-    writeRegistrationsFile(next);
-    res.json({ ok: true });
   });
 
   if (!isProduction) {
@@ -2776,15 +2838,32 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req: Request, res: Response) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
+    const distDir = path.resolve(ROOT_DIR, 'dist');
+    const hasBuiltFrontend = fs.existsSync(path.join(distDir, 'index.html'));
+    if (hasBuiltFrontend) {
+      app.use(express.static(distDir));
+      app.get('*', (_req: Request, res: Response) => {
+        res.sendFile(path.join(distDir, 'index.html'));
+      });
+    } else {
+      // Backend-only deployment mode on Render (frontend hosted separately on GitHub Pages)
+      app.get('/', (_req: Request, res: Response) => {
+        res.json({
+          ok: true,
+          service: 'royal-cup-poa-api',
+          health: '/api/health',
+        });
+      });
+      app.use((_req: Request, res: Response) => {
+        res.status(404).json({ error: 'Rota não encontrada.' });
+      });
+    }
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Royal Cup POA server listening on http://localhost:${PORT}`);
+    console.log(
+      `Royal Cup POA server listening on port ${PORT} (storage: ${storage.getStorageMode()})`,
+    );
   });
 }
 

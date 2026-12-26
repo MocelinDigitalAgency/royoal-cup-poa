@@ -137,6 +137,38 @@ export function isValidCnpj(value: string): boolean {
   return d2 === Number(digits[13]);
 }
 
+export function formatCpf(value: string): string {
+  const digits = onlyDigits(value).slice(0, 11);
+  if (digits.length <= 3) return digits;
+  if (digits.length <= 6) return `${digits.slice(0, 3)}.${digits.slice(3)}`;
+  if (digits.length <= 9) {
+    return `${digits.slice(0, 3)}.${digits.slice(3, 6)}.${digits.slice(6)}`;
+  }
+  return `${digits.slice(0, 3)}.${digits.slice(3, 6)}.${digits.slice(6, 9)}-${digits.slice(9, 11)}`;
+}
+
+export function isValidCpf(value: string): boolean {
+  const digits = onlyDigits(value);
+  if (digits.length !== 11) return false;
+  if (/^(\d)\1{10}$/.test(digits)) return false;
+
+  let sum = 0;
+  for (let i = 0; i < 9; i += 1) {
+    sum += Number(digits[i]) * (10 - i);
+  }
+  let check1 = (sum * 10) % 11;
+  if (check1 === 10) check1 = 0;
+  if (check1 !== Number(digits[9])) return false;
+
+  sum = 0;
+  for (let i = 0; i < 10; i += 1) {
+    sum += Number(digits[i]) * (11 - i);
+  }
+  let check2 = (sum * 10) % 11;
+  if (check2 === 10) check2 = 0;
+  return check2 === Number(digits[10]);
+}
+
 export function isValidPixKeyValue(raw: string): boolean {
   const value = raw.trim();
   if (value.length < 6 || value.length > 80) return false;
@@ -184,7 +216,59 @@ export function isValidPixKeyValue(raw: string): boolean {
 }
 
 export const PAYMENT_STATUS_LABEL: Record<PaymentStatus, string> = {
-  awaiting_payment: 'Pendente',
-  under_review: 'Aguardando conferência',
-  paid: 'Pagamento confirmado',
+  awaiting_payment: 'PENDENTE DE PAGAMENTO',
+  under_review: 'PENDENTE DE CONFERÊNCIA',
+  paid: 'PAGAMENTO LOCALIZADO',
+  not_found: 'PAGAMENTO NÃO LOCALIZADO',
 };
+
+export function normalizeBrazilWhatsAppDigits(rawPhone: string): string {
+  const digits = onlyDigits(rawPhone);
+  if (!digits) return '';
+  if (digits.startsWith('55') && (digits.length === 12 || digits.length === 13)) {
+    return digits;
+  }
+  if (digits.length === 10 || digits.length === 11) {
+    return `55${digits}`;
+  }
+  if (digits.length >= 12 && digits.length <= 15) {
+    return digits;
+  }
+  return '';
+}
+
+export function buildWhatsAppUrl(rawPhone: string, message: string): string {
+  const digits = normalizeBrazilWhatsAppDigits(rawPhone);
+  if (!digits) return '';
+  const cleanMessage = message.trim();
+  const query = cleanMessage ? `?text=${encodeURIComponent(cleanMessage)}` : '';
+  return `https://wa.me/${digits}${query}`;
+}
+
+export function buildPrivateTrackingUrl(
+  registrationId: string,
+  paymentToken: string,
+): string {
+  if (!registrationId || !paymentToken || typeof window === 'undefined') {
+    return '';
+  }
+  const params = new URLSearchParams({
+    inscricao: registrationId,
+    chave: paymentToken,
+  });
+  return `${window.location.origin}/#pagamento?${params.toString()}`;
+}
+
+export function buildPrivateConfirmationUrl(
+  registrationId: string,
+  paymentToken: string,
+): string {
+  if (!registrationId || !paymentToken || typeof window === 'undefined') {
+    return '';
+  }
+  const params = new URLSearchParams({
+    inscricao: registrationId,
+    chave: paymentToken,
+  });
+  return `${window.location.origin}/#confirmacao?${params.toString()}`;
+}

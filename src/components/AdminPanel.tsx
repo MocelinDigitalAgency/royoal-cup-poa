@@ -10,13 +10,16 @@ import {
   Clock,
   DollarSign,
   Download,
+  Eye,
   FileText,
   History,
   Link2,
   Lock,
   LogOut,
   Megaphone,
+  MessageCircle,
   Paperclip,
+  Phone,
   Pin,
   Plus,
   RotateCcw,
@@ -43,6 +46,7 @@ import type {
   TeamStatus,
 } from '../types';
 import {
+  buildWhatsAppUrl,
   formatBRL,
   formatCnpj,
   isValidCnpj,
@@ -69,6 +73,7 @@ import {
 } from '../lib/validation';
 import { RoyalLogo } from './RoyalLogo';
 import { AdminAuthGate } from './admin/AdminAuthGate';
+import { apiUrl } from '../lib/api';
 
 interface AdminPanelProps {
   open: boolean;
@@ -205,7 +210,10 @@ export function AdminPanel({
     useState<PaymentQueueSubTab>('under_review');
   const [paymentSearch, setPaymentSearch] = useState('');
   const [txIdDrafts, setTxIdDrafts] = useState<Record<string, string>>({});
-  const [rejectingId, setRejectingId] = useState<string | null>(null);
+  const [paymentActionModal, setPaymentActionModal] = useState<{
+    item: AthleteRegistration;
+    action: 'confirm' | 'not_found';
+  } | null>(null);
   const [rejectReasonDraft, setRejectReasonDraft] = useState('');
   const [busyPaymentId, setBusyPaymentId] = useState<string | null>(null);
   const [manualLinkOpen, setManualLinkOpen] = useState(false);
@@ -429,7 +437,7 @@ export function AdminPanel({
       return { ok: false, error: 'Sessão inválida. Faça login novamente.' };
     }
     try {
-      const res = await fetch('/api/admin/settings', {
+      const res = await fetch(apiUrl('/api/admin/settings'), {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',
@@ -677,10 +685,13 @@ export function AdminPanel({
     const active = db.registrations.filter((r) => r.status !== 'declined');
     const paid = active.filter((r) => r.paymentStatus === 'paid');
     const underReview = active.filter((r) => r.paymentStatus === 'under_review');
+    const notFound = active.filter((r) => r.paymentStatus === 'not_found');
     const recovery = active.filter(
       (r) =>
         r.paymentStatus !== 'paid' &&
-        (Boolean(r.paymentRecoveryRequested) || Boolean(r.hasReceipt)),
+        (r.paymentStatus === 'not_found' ||
+          Boolean(r.paymentRecoveryRequested) ||
+          Boolean(r.hasReceipt)),
     );
     const awaiting = active.filter(
       (r) => !r.paymentStatus || r.paymentStatus === 'awaiting_payment',
@@ -696,7 +707,7 @@ export function AdminPanel({
       underReviewCount: underReview.length,
       recoveryCount: recovery.length,
       awaitingCount: awaiting.length,
-      pendingPaymentsCount: awaiting.length + underReview.length,
+      pendingPaymentsCount: awaiting.length + underReview.length + notFound.length,
       approvedCount,
       receiptsCount,
       totalConfirmedCents,
@@ -710,6 +721,7 @@ export function AdminPanel({
       return (
         normalizeText(item.fullName).includes(q) ||
         normalizeText(item.teamName).includes(q) ||
+        normalizeText(item.phone || '').includes(q) ||
         normalizeText(item.id).includes(q) ||
         normalizeText(item.paymentRef || '').includes(q) ||
         normalizeText(item.paymentTransactionId || '').includes(q) ||
@@ -732,18 +744,22 @@ export function AdminPanel({
       .filter(
         (r) =>
           r.paymentStatus !== 'paid' &&
-          (Boolean(r.paymentRecoveryRequested) || Boolean(r.hasReceipt)),
+          (r.paymentStatus === 'not_found' ||
+            Boolean(r.paymentRecoveryRequested) ||
+            Boolean(r.hasReceipt)),
       )
       .filter(matchesSearch)
       .sort(
         (a, b) =>
           new Date(
-            b.paymentRecoveryRequestedAt ||
+            b.paymentRejectedAt ||
+              b.paymentRecoveryRequestedAt ||
               b.paymentReceiptUploadedAt ||
               b.createdAt,
           ).getTime() -
           new Date(
-            a.paymentRecoveryRequestedAt ||
+            a.paymentRejectedAt ||
+              a.paymentRecoveryRequestedAt ||
               a.paymentReceiptUploadedAt ||
               a.createdAt,
           ).getTime(),
@@ -884,7 +900,7 @@ export function AdminPanel({
 
     async function fetchServerRegistrations() {
       try {
-        const res = await fetch('/api/admin/registrations', {
+        const res = await fetch(apiUrl('/api/admin/registrations'), {
           headers: { Authorization: `Bearer ${sessionToken}` },
           cache: 'no-store',
         });
@@ -1024,7 +1040,7 @@ export function AdminPanel({
 
     async function fetchAdminPaymentConfig() {
       try {
-        const res = await fetch('/api/admin/payment-config', {
+        const res = await fetch(apiUrl('/api/admin/payment-config'), {
           headers: { Authorization: `Bearer ${sessionToken}` },
         });
         if (!res.ok || cancelled) return;
@@ -1092,7 +1108,7 @@ export function AdminPanel({
       status?: RegistrationStatus;
       goals?: number;
       paymentStatus?: PaymentStatus;
-      paymentAction?: 'confirm' | 'reject';
+      paymentAction?: 'confirm' | 'reject' | 'not_found';
       transactionId?: string;
       rejectionReason?: string;
     },
@@ -1105,7 +1121,7 @@ export function AdminPanel({
       return { ok: false, error: 'Sessão administrativa expirada.' };
     }
     try {
-      const res = await fetch(`/api/admin/registrations/${encodeURIComponent(id)}`, {
+      const res = await fetch(apiUrl(`/api/admin/registrations/${encodeURIComponent(id)}`), {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',
@@ -1187,7 +1203,7 @@ export function AdminPanel({
     setLoadingReceiptId(item.id);
     try {
       const res = await fetch(
-        `/api/admin/registrations/${encodeURIComponent(item.id)}/receipt`,
+        apiUrl(`/api/admin/registrations/${encodeURIComponent(item.id)}/receipt`),
         {
           headers: { Authorization: `Bearer ${sessionToken}` },
           cache: 'no-store',
@@ -1233,7 +1249,7 @@ export function AdminPanel({
     }
     setLinkingManual(true);
     try {
-      const res = await fetch('/api/admin/payments/manual-link', {
+      const res = await fetch(apiUrl('/api/admin/payments/manual-link'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -1283,6 +1299,14 @@ export function AdminPanel({
     }
   }
 
+  function openPaymentActionModal(
+    item: AthleteRegistration,
+    action: 'confirm' | 'not_found',
+  ) {
+    setRejectReasonDraft('');
+    setPaymentActionModal({ item, action });
+  }
+
   async function handleConfirmPayment(item: AthleteRegistration) {
     const draftTxId = (txIdDrafts[item.id] ?? '').trim();
     setBusyPaymentId(item.id);
@@ -1303,9 +1327,9 @@ export function AdminPanel({
         delete next[item.id];
         return next;
       });
-      setRejectingId((curr) => (curr === item.id ? null : curr));
+      setPaymentActionModal(null);
       showToast(
-        `Pagamento de ${item.fullName} confirmado! Status atualizado para "Pagamento confirmado".`,
+        `Pagamento de ${item.fullName} confirmado por ${organizerName}! Inscrição aprovada e liberada para o atleta.`,
       );
     } finally {
       setBusyPaymentId(null);
@@ -1317,24 +1341,37 @@ export function AdminPanel({
     setBusyPaymentId(item.id);
     try {
       const result = await syncServerAthleteUpdate(item.id, {
-        paymentAction: 'reject',
+        paymentAction: 'not_found',
         rejectionReason: reason || undefined,
       });
       if (!result.ok || !result.registration) {
         showToast(
-          result.error || 'Erro ao rejeitar pagamento no servidor.',
+          result.error || 'Erro ao marcar pagamento como não localizado.',
         );
         return;
       }
       applyServerRegistrationPatch(result.registration);
-      setRejectingId(null);
+      setPaymentActionModal(null);
       setRejectReasonDraft('');
       showToast(
-        `Pagamento de ${item.fullName} rejeitado e retornado para "Pendente".`,
+        `Pagamento de ${item.fullName} marcado como "PAGAMENTO NÃO LOCALIZADO".`,
       );
     } finally {
       setBusyPaymentId(null);
     }
+  }
+
+  function buildAthleteWhatsAppLink(item: AthleteRegistration): string {
+    const amountLabel = formatBRL(item.paymentAmountCents ?? 4000);
+    const refLabel = item.paymentRef || item.id;
+    const pStatus = item.paymentStatus ?? 'awaiting_payment';
+    const message =
+      pStatus === 'paid'
+        ? `Olá, ${item.fullName}! Seu pagamento de ${amountLabel} na Royal Cup POA foi confirmado e sua inscrição (${refLabel}) pela equipe ${item.teamName} está oficialmente aprovada! Sua vaga está garantida. Nos vemos em campo!`
+        : pStatus === 'not_found'
+          ? `Olá, ${item.fullName}! Aqui é a organização da Royal Cup POA. Ainda não localizamos o seu pagamento Pix de ${amountLabel} referente à inscrição ${refLabel} (equipe ${item.teamName}). Por favor, envie o comprovante por aqui para concluirmos a conferência — não é necessário realizar outro pagamento.`
+          : `Olá, ${item.fullName}! Aqui é a organização da Royal Cup POA sobre a sua inscrição ${refLabel} pela equipe ${item.teamName}. Recebemos sua solicitação de conferência do Pix de ${amountLabel} e estamos verificando seu pagamento.`;
+    return buildWhatsAppUrl(item.phone || '', message);
   }
 
   async function handleSavePaymentConfig(event: FormEvent<HTMLFormElement>) {
@@ -1357,7 +1394,7 @@ export function AdminPanel({
 
     setSavingPayment(true);
     try {
-      const res = await fetch('/api/admin/payment-config', {
+      const res = await fetch(apiUrl('/api/admin/payment-config'), {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',
@@ -1408,7 +1445,7 @@ export function AdminPanel({
   async function syncServerAthleteDelete(id: string) {
     if (!sessionToken) return;
     try {
-      await fetch(`/api/admin/registrations/${encodeURIComponent(id)}`, {
+      await fetch(apiUrl(`/api/admin/registrations/${encodeURIComponent(id)}`), {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${sessionToken}` },
       });
@@ -1423,7 +1460,7 @@ export function AdminPanel({
     setOrganizerName('');
     if (token) {
       try {
-        await fetch('/api/admin/logout', {
+        await fetch(apiUrl('/api/admin/logout'), {
           method: 'POST',
           headers: { Authorization: `Bearer ${token}` },
         });
@@ -1439,7 +1476,7 @@ export function AdminPanel({
       return;
     }
     try {
-      const res = await fetch('/api/admin/change-password', {
+      const res = await fetch(apiUrl('/api/admin/change-password'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -2245,7 +2282,9 @@ export function AdminPanel({
                                     <button
                                       type="button"
                                       disabled={busyPaymentId === item.id}
-                                      onClick={() => void handleConfirmPayment(item)}
+                                      onClick={() =>
+                                        openPaymentActionModal(item, 'confirm')
+                                      }
                                       className="inline-flex cursor-pointer items-center gap-1 rounded border border-gold-500 bg-white px-2 py-0.5 text-[10px] font-bold text-gold-800 hover:bg-gold-400 hover:text-obsidian-950 disabled:opacity-55"
                                     >
                                       <DollarSign className="h-3 w-3" aria-hidden="true" />
@@ -2422,7 +2461,7 @@ export function AdminPanel({
                       [
                         {
                           id: 'under_review',
-                          label: `Informados (${paymentQueues.underReview.length})`,
+                          label: `Aguardando conferência (${paymentQueues.underReview.length})`,
                           icon: Clock,
                         },
                         {
@@ -2744,6 +2783,20 @@ export function AdminPanel({
                 </div>
               ) : (
                 <div className="royal-panel overflow-hidden rounded-xl">
+                  <div className="border-b border-gold-300/60 bg-ivory-100/80 px-5 py-3 flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="font-display text-sm font-bold text-obsidian-950">
+                      {paymentSubTab === 'under_review'
+                        ? 'Pagamentos aguardando conferência'
+                        : paymentSubTab === 'recovery'
+                          ? 'Pagamentos não localizados / com comprovante'
+                          : paymentSubTab === 'awaiting_payment'
+                            ? 'Inscrições aguardando envio do Pix'
+                            : 'Pagamentos confirmados'}
+                    </h3>
+                    <span className="text-[11px] font-semibold text-gold-800">
+                      Conferência manual exclusiva para administradores autenticados
+                    </span>
+                  </div>
                   {(() => {
                     const rows =
                       paymentSubTab === 'under_review'
@@ -2757,9 +2810,9 @@ export function AdminPanel({
                       return (
                         <div className="p-8 text-center text-sm text-gold-700">
                           {paymentSubTab === 'under_review'
-                            ? 'Nenhum pagamento informado aguardando conferência.'
+                            ? 'Nenhum pagamento aguardando conferência no momento.'
                             : paymentSubTab === 'recovery'
-                              ? 'Nenhuma solicitação de recuperação ou comprovante pendente.'
+                              ? 'Nenhum pagamento marcado como não localizado no momento.'
                               : paymentSubTab === 'awaiting_payment'
                                 ? 'Nenhum pagamento pendente encontrado.'
                                 : 'Nenhum pagamento confirmado ainda.'}
@@ -2771,110 +2824,159 @@ export function AdminPanel({
                         {rows.map((item) => {
                           const pStatus = item.paymentStatus ?? 'awaiting_payment';
                           const isBusy = busyPaymentId === item.id;
-                          const isRejectOpen = rejectingId === item.id;
+                          const whatsappHref = buildAthleteWhatsAppLink(item);
+                          const txDisplay =
+                            item.paymentTransactionId ||
+                            item.paymentReceiptRef ||
+                            'Não informado';
+                          const sentAt =
+                            item.paymentNotifiedAt ||
+                            item.paymentReceiptUploadedAt ||
+                            item.createdAt;
                           return (
                             <div
                               key={item.id}
-                              className="flex flex-col gap-4 p-5 lg:flex-row lg:items-center lg:justify-between hover:bg-ivory-100/50"
+                              className="flex flex-col gap-5 p-5 lg:flex-row lg:items-start lg:justify-between hover:bg-ivory-100/50"
                             >
-                              <div className="space-y-1.5 min-w-0">
+                              <div className="min-w-0 flex-1 space-y-3">
                                 <div className="flex flex-wrap items-center gap-2">
-                                  <p className="font-display text-sm font-bold text-obsidian-950">
+                                  <p className="font-display text-base font-bold text-obsidian-950">
                                     {item.fullName}
                                   </p>
-                                  <span className="text-xs font-medium text-gold-800">
-                                    {item.teamName}
+                                  <span className="text-xs font-semibold text-gold-800">
+                                    {item.teamName} · Camisa #{item.jerseyNumber}
                                   </span>
                                   <span
-                                    className={`inline-flex items-center rounded px-2 py-0.5 text-[10px] font-bold uppercase tracking-[0.04em] ${
+                                    className={`inline-flex items-center gap-1 rounded px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-[0.05em] ${
                                       pStatus === 'paid'
                                         ? 'bg-emerald-100 text-emerald-900'
-                                        : pStatus === 'under_review'
-                                          ? 'bg-gold-300/60 text-obsidian-950'
-                                          : 'bg-ivory-200 text-gold-800'
+                                        : 'bg-red-100 text-red-800'
                                     }`}
                                   >
-                                    {PAYMENT_STATUS_LABEL[pStatus]}
-                                  </span>
-                                  {item.paymentRecoveryRequested &&
-                                    pStatus !== 'paid' && (
-                                      <span className="inline-flex items-center rounded bg-amber-100 px-2 py-0.5 text-[10px] font-bold uppercase tracking-[0.04em] text-amber-900">
-                                        Recuperação solicitada
-                                      </span>
+                                    {pStatus === 'paid' ? (
+                                      <CheckCircle2
+                                        className="h-3 w-3"
+                                        aria-hidden="true"
+                                      />
+                                    ) : (
+                                      <AlertCircle
+                                        className="h-3 w-3"
+                                        aria-hidden="true"
+                                      />
                                     )}
+                                    <span>{PAYMENT_STATUS_LABEL[pStatus]}</span>
+                                  </span>
                                 </div>
 
-                                <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-obsidian-800">
-                                  <span>
-                                    <strong className="text-obsidian-950">
-                                      ID inscrição:
-                                    </strong>{' '}
-                                    <span className="font-mono text-[11px]">
-                                      {item.paymentRef || item.id}
-                                    </span>
-                                  </span>
-                                  <span>
-                                    <strong className="text-obsidian-950">
-                                      Valor:
-                                    </strong>{' '}
-                                    <span className="font-mono font-semibold">
+                                <dl className="grid grid-cols-1 gap-x-5 gap-y-2 rounded-lg border border-gold-300/45 bg-ivory-50/70 p-3.5 text-xs sm:grid-cols-2 xl:grid-cols-3">
+                                  <div>
+                                    <dt className="text-[10px] font-bold tracking-[0.06em] text-gold-800 uppercase">
+                                      Campeonato
+                                    </dt>
+                                    <dd className="mt-0.5 font-semibold text-obsidian-950">
+                                      Royal Cup POA
+                                    </dd>
+                                  </div>
+
+                                  <div>
+                                    <dt className="text-[10px] font-bold tracking-[0.06em] text-gold-800 uppercase">
+                                      Valor da inscrição
+                                    </dt>
+                                    <dd className="mt-0.5 font-mono font-bold text-obsidian-950">
                                       {formatBRL(item.paymentAmountCents ?? 4000)}
-                                    </span>
-                                  </span>
-                                  <span>
-                                    <strong className="text-obsidian-950">
-                                      Inscrição:
-                                    </strong>{' '}
-                                    {REG_STATUS_LABEL[item.status]}
-                                  </span>
-                                  {item.paymentNotifiedAt && (
-                                    <span>
-                                      <strong className="text-obsidian-950">
-                                        Informado em:
-                                      </strong>{' '}
-                                      {formatDateTimeBR(item.paymentNotifiedAt)}
-                                    </span>
-                                  )}
-                                  {item.paymentConfirmedAt && (
-                                    <span>
-                                      <strong className="text-obsidian-950">
-                                        Confirmado em:
-                                      </strong>{' '}
-                                      {formatDateTimeBR(item.paymentConfirmedAt)}
-                                    </span>
-                                  )}
-                                  {item.paymentTransactionId && (
-                                    <span>
-                                      <strong className="text-obsidian-950">
-                                        EndToEnd ID:
-                                      </strong>{' '}
-                                      <span className="font-mono">
-                                        {item.paymentTransactionId}
-                                      </span>
-                                    </span>
-                                  )}
-                                </div>
+                                    </dd>
+                                  </div>
 
-                                {(item.paymentPayerName ||
-                                  item.paymentPayerBank ||
-                                  item.paymentReceiptRef) && (
-                                  <p className="text-[11px] text-gold-800">
-                                    Dados informados:{' '}
-                                    {[
-                                      item.paymentPayerName
-                                        ? `Titular: ${item.paymentPayerName}`
-                                        : '',
-                                      item.paymentPayerBank
-                                        ? `Banco: ${item.paymentPayerBank}`
-                                        : '',
-                                      item.paymentReceiptRef
-                                        ? `Ref./E2E: ${item.paymentReceiptRef}`
-                                        : '',
-                                    ]
-                                      .filter(Boolean)
-                                      .join(' · ')}
-                                  </p>
-                                )}
+                                  <div>
+                                    <dt className="text-[10px] font-bold tracking-[0.06em] text-gold-800 uppercase">
+                                      Telefone
+                                    </dt>
+                                    <dd className="mt-0.5 inline-flex items-center gap-1 font-mono text-[11px] font-semibold text-obsidian-900">
+                                      <Phone
+                                        className="h-3 w-3 text-gold-700"
+                                        aria-hidden="true"
+                                      />
+                                      <span>{item.phone || 'Não informado'}</span>
+                                    </dd>
+                                  </div>
+
+                                  <div>
+                                    <dt className="text-[10px] font-bold tracking-[0.06em] text-gold-800 uppercase">
+                                      Titular do Pix
+                                    </dt>
+                                    <dd className="mt-0.5 font-semibold text-obsidian-950">
+                                      {item.paymentPayerName || 'Não informado'}
+                                    </dd>
+                                  </div>
+
+                                  <div>
+                                    <dt className="text-[10px] font-bold tracking-[0.06em] text-gold-800 uppercase">
+                                      Banco utilizado
+                                    </dt>
+                                    <dd className="mt-0.5 font-semibold text-obsidian-950">
+                                      {item.paymentPayerBank || 'Não informado'}
+                                    </dd>
+                                  </div>
+
+                                  <div>
+                                    <dt className="text-[10px] font-bold tracking-[0.06em] text-gold-800 uppercase">
+                                      CPF / ID da transação
+                                    </dt>
+                                    <dd className="mt-0.5 break-all font-mono text-[11px] text-obsidian-900">
+                                      {item.paymentReceiptRef &&
+                                      item.paymentTransactionId &&
+                                      item.paymentReceiptRef !==
+                                        item.paymentTransactionId
+                                        ? `${item.paymentReceiptRef} · ${item.paymentTransactionId}`
+                                        : txDisplay}
+                                    </dd>
+                                  </div>
+
+                                  <div>
+                                    <dt className="text-[10px] font-bold tracking-[0.06em] text-gold-800 uppercase">
+                                      Data e horário do envio
+                                    </dt>
+                                    <dd className="mt-0.5 font-mono text-[11px] text-obsidian-900">
+                                      {formatDateTimeBR(sentAt)}
+                                    </dd>
+                                  </div>
+
+                                  <div>
+                                    <dt className="text-[10px] font-bold tracking-[0.06em] text-gold-800 uppercase">
+                                      Comprovante anexado
+                                    </dt>
+                                    <dd className="mt-0.5 text-[11px] font-semibold">
+                                      {item.hasReceipt ? (
+                                        <span className="inline-flex items-center gap-1 text-emerald-800">
+                                          <Paperclip
+                                            className="h-3 w-3 shrink-0"
+                                            aria-hidden="true"
+                                          />
+                                          <span className="truncate max-w-[200px]">
+                                            {item.paymentReceiptOriginalName ||
+                                              'Anexado (privado)'}
+                                          </span>
+                                        </span>
+                                      ) : (
+                                        <span className="text-red-700">
+                                          Não anexado
+                                        </span>
+                                      )}
+                                    </dd>
+                                  </div>
+
+                                  <div>
+                                    <dt className="text-[10px] font-bold tracking-[0.06em] text-gold-800 uppercase">
+                                      Nº da inscrição · Status
+                                    </dt>
+                                    <dd className="mt-0.5 font-mono text-[11px] text-obsidian-900">
+                                      {item.paymentRef || item.id} ·{' '}
+                                      <span className="font-sans font-semibold">
+                                        {REG_STATUS_LABEL[item.status]}
+                                      </span>
+                                    </dd>
+                                  </div>
+                                </dl>
 
                                 {item.paymentRecoveryNote &&
                                   pStatus !== 'paid' && (
@@ -2886,145 +2988,124 @@ export function AdminPanel({
                                     </p>
                                   )}
 
-                                {item.hasReceipt && (
-                                  <button
-                                    type="button"
-                                    disabled={loadingReceiptId === item.id}
-                                    onClick={() =>
-                                      void handleViewPrivateReceipt(item)
-                                    }
-                                    className="inline-flex cursor-pointer items-center gap-1.5 rounded border border-gold-400 bg-white px-2.5 py-1 text-[11px] font-bold text-gold-800 hover:bg-ivory-200 disabled:opacity-60"
-                                  >
-                                    <Paperclip
-                                      className="h-3.5 w-3.5"
-                                      aria-hidden="true"
-                                    />
-                                    <span>
-                                      {loadingReceiptId === item.id
-                                        ? 'Abrindo comprovante...'
-                                        : `Ver comprovante privado${item.paymentReceiptOriginalName ? ` (${item.paymentReceiptOriginalName})` : ''}`}
-                                    </span>
-                                  </button>
+                                {item.paymentConfirmedAt && pStatus === 'paid' && (
+                                  <p className="text-xs font-semibold text-emerald-800">
+                                    Confirmado por{' '}
+                                    {item.paymentConfirmedBy || 'Organização'} em{' '}
+                                    {formatDateTimeBR(item.paymentConfirmedAt)}
+                                  </p>
                                 )}
 
                                 {item.paymentRejectedAt &&
                                   pStatus !== 'paid' && (
-                                    <p className="text-[11px] font-medium text-amber-800">
-                                      Última rejeição (
+                                    <p className="text-[11px] font-medium text-red-700">
+                                      Marcado como não localizado em{' '}
                                       {formatDateTimeBR(item.paymentRejectedAt)}
-                                      ):{' '}
+                                      {item.paymentRejectedBy
+                                        ? ` (${item.paymentRejectedBy})`
+                                        : ''}
+                                      :{' '}
                                       {item.paymentRejectionReason ||
-                                        'Não localizado no extrato.'}
+                                        'Pagamento não localizado no extrato.'}
                                     </p>
                                   )}
                               </div>
 
-                              {pStatus !== 'paid' ? (
-                                <div className="flex flex-col gap-2 shrink-0 lg:w-96">
-                                  <input
-                                    type="text"
-                                    maxLength={64}
-                                    value={txIdDrafts[item.id] ?? ''}
-                                    onChange={(e) =>
-                                      setTxIdDrafts((prev) => ({
-                                        ...prev,
-                                        [item.id]: e.target.value,
-                                      }))
-                                    }
-                                    placeholder="EndToEnd ID / ID da transação (opcional)"
-                                    className="w-full rounded-md border border-gold-300 bg-white px-3 py-1.5 font-mono text-[11px] text-obsidian-900 placeholder:text-gold-700/65 focus:border-gold-600 focus:outline-none"
+                              <div className="flex shrink-0 flex-col gap-2 lg:w-[320px]">
+                                <button
+                                  type="button"
+                                  disabled={
+                                    !item.hasReceipt ||
+                                    loadingReceiptId === item.id
+                                  }
+                                  onClick={() =>
+                                    void handleViewPrivateReceipt(item)
+                                  }
+                                  className="inline-flex min-h-[40px] w-full cursor-pointer items-center justify-center gap-1.5 rounded-md border border-gold-500 bg-white px-3 py-2 text-[11px] font-bold tracking-[0.04em] text-obsidian-950 uppercase transition-colors hover:bg-ivory-200 disabled:cursor-not-allowed disabled:border-ivory-300 disabled:bg-ivory-100 disabled:text-gold-700/60"
+                                >
+                                  <Eye
+                                    className="h-3.5 w-3.5 shrink-0 text-gold-700"
+                                    aria-hidden="true"
                                   />
-                                  <div className="flex flex-wrap gap-2">
+                                  <span>
+                                    {loadingReceiptId === item.id
+                                      ? 'ABRINDO COMPROVANTE...'
+                                      : item.hasReceipt
+                                        ? 'VISUALIZAR COMPROVANTE'
+                                        : 'SEM COMPROVANTE ANEXADO'}
+                                  </span>
+                                </button>
+
+                                {pStatus !== 'paid' && (
+                                  <>
+                                    <input
+                                      type="text"
+                                      maxLength={64}
+                                      value={txIdDrafts[item.id] ?? ''}
+                                      onChange={(e) =>
+                                        setTxIdDrafts((prev) => ({
+                                          ...prev,
+                                          [item.id]: e.target.value,
+                                        }))
+                                      }
+                                      placeholder="EndToEnd ID do extrato (opcional)"
+                                      className="w-full rounded-md border border-gold-300 bg-white px-3 py-1.5 font-mono text-[11px] text-obsidian-900 placeholder:text-gold-700/65 focus:border-gold-600 focus:outline-none"
+                                    />
+
                                     <button
                                       type="button"
                                       disabled={isBusy}
                                       onClick={() =>
-                                        void handleConfirmPayment(item)
+                                        openPaymentActionModal(item, 'confirm')
                                       }
-                                      className="inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-md bg-emerald-600 px-3 py-2 text-xs font-bold text-white transition-colors hover:bg-emerald-700 disabled:opacity-60"
+                                      className="inline-flex min-h-[42px] w-full cursor-pointer items-center justify-center gap-1.5 rounded-md bg-emerald-600 px-3 py-2 text-[11px] font-bold tracking-[0.04em] text-white uppercase transition-colors hover:bg-emerald-700 disabled:opacity-60"
                                     >
                                       <CheckCircle2
-                                        className="h-3.5 w-3.5"
+                                        className="h-3.5 w-3.5 shrink-0"
                                         aria-hidden="true"
                                       />
                                       <span>
                                         {isBusy
-                                          ? 'Processando...'
-                                          : 'Confirmar pagamento'}
+                                          ? 'PROCESSANDO...'
+                                          : 'CONFIRMAR PAGAMENTO'}
                                       </span>
                                     </button>
+
                                     <button
                                       type="button"
                                       disabled={isBusy}
-                                      onClick={() => {
-                                        if (isRejectOpen) {
-                                          setRejectingId(null);
-                                          setRejectReasonDraft('');
-                                        } else {
-                                          setRejectingId(item.id);
-                                          setRejectReasonDraft('');
-                                        }
-                                      }}
-                                      className="inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-md border border-amber-500 bg-white px-3 py-2 text-xs font-bold text-amber-800 hover:bg-amber-50 disabled:opacity-60"
+                                      onClick={() =>
+                                        openPaymentActionModal(
+                                          item,
+                                          'not_found',
+                                        )
+                                      }
+                                      className="inline-flex min-h-[40px] w-full cursor-pointer items-center justify-center gap-1.5 rounded-md border border-red-400 bg-white px-3 py-2 text-[11px] font-bold tracking-[0.04em] text-red-700 uppercase transition-colors hover:bg-red-50 disabled:opacity-60"
                                     >
-                                      <X
-                                        className="h-3.5 w-3.5"
+                                      <AlertCircle
+                                        className="h-3.5 w-3.5 shrink-0"
                                         aria-hidden="true"
                                       />
-                                      <span>Rejeitar pagamento</span>
+                                      <span>PAGAMENTO NÃO LOCALIZADO</span>
                                     </button>
-                                  </div>
+                                  </>
+                                )}
 
-                                  {isRejectOpen && (
-                                    <div className="space-y-2 rounded-md border border-amber-300 bg-amber-50/70 p-2.5">
-                                      <input
-                                        type="text"
-                                        maxLength={160}
-                                        value={rejectReasonDraft}
-                                        onChange={(e) =>
-                                          setRejectReasonDraft(e.target.value)
-                                        }
-                                        placeholder="Motivo (opcional): ex. valor não encontrado no extrato"
-                                        className="w-full rounded border border-amber-400 bg-white px-2.5 py-1.5 text-[11px] text-obsidian-900 focus:outline-none"
-                                      />
-                                      <div className="flex justify-end gap-2">
-                                        <button
-                                          type="button"
-                                          onClick={() => {
-                                            setRejectingId(null);
-                                            setRejectReasonDraft('');
-                                          }}
-                                          className="cursor-pointer px-2.5 py-1 text-[11px] font-semibold text-obsidian-800 hover:underline"
-                                        >
-                                          Cancelar
-                                        </button>
-                                        <button
-                                          type="button"
-                                          disabled={isBusy}
-                                          onClick={() =>
-                                            void handleRejectPayment(item)
-                                          }
-                                          className="cursor-pointer rounded bg-amber-600 px-3 py-1 text-[11px] font-bold text-white hover:bg-amber-700 disabled:opacity-60"
-                                        >
-                                          Confirmar rejeição
-                                        </button>
-                                      </div>
-                                    </div>
-                                  )}
-                                </div>
-                              ) : (
-                                <div className="shrink-0 text-right text-[11px] text-emerald-800 space-y-0.5">
-                                  <p className="font-bold">
-                                    Confirmado por{' '}
-                                    {item.paymentConfirmedBy || 'Organização'}
-                                  </p>
-                                  {item.paymentTransactionId && (
-                                    <p className="font-mono text-emerald-900">
-                                      {item.paymentTransactionId}
-                                    </p>
-                                  )}
-                                </div>
-                              )}
+                                {whatsappHref && (
+                                  <a
+                                    href={whatsappHref}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-md border border-emerald-600/70 bg-emerald-50 px-3 py-2 text-[11px] font-bold tracking-[0.04em] text-emerald-900 uppercase transition-colors hover:bg-emerald-100"
+                                  >
+                                    <MessageCircle
+                                      className="h-3.5 w-3.5 shrink-0"
+                                      aria-hidden="true"
+                                    />
+                                    <span>CONTATAR PELO WHATSAPP</span>
+                                  </a>
+                                )}
+                              </div>
                             </div>
                           );
                         })}
@@ -4405,6 +4486,199 @@ export function AdminPanel({
             </div>
           )}
         </div>
+
+        {paymentActionModal && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={
+              paymentActionModal.action === 'confirm'
+                ? 'Confirmar aprovação do pagamento Pix'
+                : 'Confirmar marcação de pagamento não localizado'
+            }
+            className="fixed inset-0 z-[70] flex items-center justify-center bg-obsidian-950/75 p-4"
+          >
+            <div className="w-full max-w-lg overflow-hidden rounded-xl border border-gold-400/70 bg-white shadow-2xl">
+              <div className="flex items-center justify-between gap-3 border-b border-gold-300 bg-ivory-100 px-5 py-4">
+                <div className="flex items-center gap-2">
+                  {paymentActionModal.action === 'confirm' ? (
+                    <CheckCircle2
+                      className="h-5 w-5 text-emerald-600"
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <AlertCircle
+                      className="h-5 w-5 text-red-600"
+                      aria-hidden="true"
+                    />
+                  )}
+                  <h3 className="font-display text-sm font-bold text-obsidian-950 uppercase">
+                    {paymentActionModal.action === 'confirm'
+                      ? 'Confirmar pagamento Pix'
+                      : 'Confirmar pagamento não localizado'}
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  disabled={busyPaymentId === paymentActionModal.item.id}
+                  onClick={() => setPaymentActionModal(null)}
+                  aria-label="Fechar confirmação"
+                  className="cursor-pointer rounded-md border border-gold-300 p-1.5 text-obsidian-900 hover:bg-ivory-200 disabled:opacity-50"
+                >
+                  <X className="h-4 w-4" aria-hidden="true" />
+                </button>
+              </div>
+
+              <div className="space-y-4 p-5">
+                <p className="text-xs leading-relaxed text-obsidian-800">
+                  {paymentActionModal.action === 'confirm'
+                    ? `Tem certeza que deseja confirmar o pagamento de ${paymentActionModal.item.fullName}? A inscrição será imediatamente aprovada no banco de dados com o registro de ${organizerName} e o atleta será redirecionado para a tela oficial de confirmação.`
+                    : `Tem certeza que deseja marcar o pagamento de ${paymentActionModal.item.fullName} como "PAGAMENTO NÃO LOCALIZADO"? O atleta verá a orientação para reenviar o comprovante ou falar com a organização.`}
+                </p>
+
+                <dl className="grid grid-cols-2 gap-3 rounded-lg border border-gold-300/60 bg-ivory-100/70 p-3.5 text-xs">
+                  <div>
+                    <dt className="text-[10px] font-bold text-gold-800 uppercase">
+                      Atleta
+                    </dt>
+                    <dd className="mt-0.5 font-bold text-obsidian-950">
+                      {paymentActionModal.item.fullName}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-[10px] font-bold text-gold-800 uppercase">
+                      Equipe · Camisa
+                    </dt>
+                    <dd className="mt-0.5 font-semibold text-obsidian-950">
+                      {paymentActionModal.item.teamName} · #
+                      {paymentActionModal.item.jerseyNumber}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-[10px] font-bold text-gold-800 uppercase">
+                      Valor · Inscrição
+                    </dt>
+                    <dd className="mt-0.5 font-mono font-bold text-obsidian-950">
+                      {formatBRL(
+                        paymentActionModal.item.paymentAmountCents ?? 4000,
+                      )}{' '}
+                      ·{' '}
+                      {paymentActionModal.item.paymentRef ||
+                        paymentActionModal.item.id}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt className="text-[10px] font-bold text-gold-800 uppercase">
+                      Titular · Banco
+                    </dt>
+                    <dd className="mt-0.5 font-semibold text-obsidian-950">
+                      {paymentActionModal.item.paymentPayerName ||
+                        'Não informado'}{' '}
+                      ·{' '}
+                      {paymentActionModal.item.paymentPayerBank ||
+                        'Não informado'}
+                    </dd>
+                  </div>
+                  <div className="col-span-2">
+                    <dt className="text-[10px] font-bold text-gold-800 uppercase">
+                      Administrador responsável
+                    </dt>
+                    <dd className="mt-0.5 font-semibold text-obsidian-950">
+                      {organizerName}
+                    </dd>
+                  </div>
+                </dl>
+
+                {paymentActionModal.action === 'confirm' ? (
+                  <div>
+                    <label
+                      htmlFor="modal-confirm-txid"
+                      className="mb-1 block text-[11px] font-bold text-obsidian-900 uppercase"
+                    >
+                      ID da transação / EndToEnd ID (opcional)
+                    </label>
+                    <input
+                      id="modal-confirm-txid"
+                      type="text"
+                      maxLength={64}
+                      value={txIdDrafts[paymentActionModal.item.id] ?? ''}
+                      onChange={(e) =>
+                        setTxIdDrafts((prev) => ({
+                          ...prev,
+                          [paymentActionModal.item.id]: e.target.value,
+                        }))
+                      }
+                      placeholder="Ex.: E182361202026..."
+                      className="w-full rounded-md border border-gold-300 bg-white px-3 py-2 font-mono text-xs text-obsidian-900 focus:border-gold-600 focus:outline-none"
+                    />
+                  </div>
+                ) : (
+                  <div>
+                    <label
+                      htmlFor="modal-reject-reason"
+                      className="mb-1 block text-[11px] font-bold text-obsidian-900 uppercase"
+                    >
+                      Observação para o registro interno (opcional)
+                    </label>
+                    <input
+                      id="modal-reject-reason"
+                      type="text"
+                      maxLength={160}
+                      value={rejectReasonDraft}
+                      onChange={(e) => setRejectReasonDraft(e.target.value)}
+                      placeholder="Ex.: valor não identificado no extrato Nubank PJ"
+                      className="w-full rounded-md border border-red-300 bg-white px-3 py-2 text-xs text-obsidian-900 focus:border-red-500 focus:outline-none"
+                    />
+                  </div>
+                )}
+
+                <div className="flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:justify-end">
+                  <button
+                    type="button"
+                    disabled={busyPaymentId === paymentActionModal.item.id}
+                    onClick={() => setPaymentActionModal(null)}
+                    className="inline-flex min-h-[42px] cursor-pointer items-center justify-center rounded-md border border-gold-300 bg-white px-4 py-2 text-xs font-bold text-obsidian-900 hover:bg-ivory-100 disabled:opacity-50"
+                  >
+                    Cancelar
+                  </button>
+                  {paymentActionModal.action === 'confirm' ? (
+                    <button
+                      type="button"
+                      disabled={busyPaymentId === paymentActionModal.item.id}
+                      onClick={() =>
+                        void handleConfirmPayment(paymentActionModal.item)
+                      }
+                      className="inline-flex min-h-[42px] cursor-pointer items-center justify-center gap-1.5 rounded-md bg-emerald-600 px-5 py-2 text-xs font-bold text-white uppercase hover:bg-emerald-700 disabled:opacity-60"
+                    >
+                      <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                      <span>
+                        {busyPaymentId === paymentActionModal.item.id
+                          ? 'CONFIRMANDO...'
+                          : 'CONFIRMAR PAGAMENTO'}
+                      </span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={busyPaymentId === paymentActionModal.item.id}
+                      onClick={() =>
+                        void handleRejectPayment(paymentActionModal.item)
+                      }
+                      className="inline-flex min-h-[42px] cursor-pointer items-center justify-center gap-1.5 rounded-md bg-red-600 px-5 py-2 text-xs font-bold text-white uppercase hover:bg-red-700 disabled:opacity-60"
+                    >
+                      <AlertCircle className="h-4 w-4" aria-hidden="true" />
+                      <span>
+                        {busyPaymentId === paymentActionModal.item.id
+                          ? 'REGISTRANDO...'
+                          : 'CONFIRMAR NÃO LOCALIZADO'}
+                      </span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
       </main>
     </div>
   );

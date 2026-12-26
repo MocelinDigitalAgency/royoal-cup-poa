@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { KeyRound, Lock, ShieldAlert, X } from 'lucide-react';
 import { RoyalLogo } from '../RoyalLogo';
+import { apiUrl } from '../../lib/api';
 
 interface AdminAuthGateProps {
   onAuthenticated: (token: string, organizerName: string) => void;
@@ -25,7 +26,7 @@ export function AdminAuthGate({ onAuthenticated, onClose }: AdminAuthGateProps) 
 
   useEffect(() => {
     let active = true;
-    fetch('/api/admin/master-status')
+    fetch(apiUrl('/api/admin/master-status'))
       .then((res) => res.json())
       .then((data: { configured?: boolean }) => {
         if (!active) return;
@@ -45,7 +46,7 @@ export function AdminAuthGate({ onAuthenticated, onClose }: AdminAuthGateProps) 
     setMasterPasswordConfirm('');
     setError('');
     try {
-      const res = await fetch('/api/admin/status');
+      const res = await fetch(apiUrl('/api/admin/status'));
       const data = (await res.json()) as { configured?: boolean };
       setStage(data.configured ? 'org-login' : 'org-claim');
     } catch {
@@ -67,7 +68,7 @@ export function AdminAuthGate({ onAuthenticated, onClose }: AdminAuthGateProps) 
 
     setBusy(true);
     try {
-      const res = await fetch('/api/admin/master-claim', {
+      const res = await fetch(apiUrl('/api/admin/master-claim'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ masterPassword: masterPassword.trim() }),
@@ -94,7 +95,7 @@ export function AdminAuthGate({ onAuthenticated, onClose }: AdminAuthGateProps) 
 
     setBusy(true);
     try {
-      const res = await fetch('/api/admin/master-verify', {
+      const res = await fetch(apiUrl('/api/admin/master-verify'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ masterPassword }),
@@ -126,7 +127,7 @@ export function AdminAuthGate({ onAuthenticated, onClose }: AdminAuthGateProps) 
 
     setBusy(true);
     try {
-      const response = await fetch('/api/admin/claim', {
+      const response = await fetch(apiUrl('/api/admin/claim'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -162,7 +163,7 @@ export function AdminAuthGate({ onAuthenticated, onClose }: AdminAuthGateProps) 
 
     setBusy(true);
     try {
-      const response = await fetch('/api/admin/login', {
+      const response = await fetch(apiUrl('/api/admin/login'), {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

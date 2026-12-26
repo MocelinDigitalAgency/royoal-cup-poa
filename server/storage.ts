@@ -1,0 +1,812 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+
+export type PaymentStatusServer =
+  | 'awaiting_payment'
+  | 'under_review'
+  | 'paid'
+  | 'not_found';
+
+export type PaymentHistoryActionServer =
+  | 'notified'
+  | 'confirmed'
+  | 'rejected'
+  | 'webhook_confirmed'
+  | 'recovery_requested'
+  | 'manual_linked';
+
+export interface PaymentHistoryEntryServer {
+  id: string;
+  action: PaymentHistoryActionServer;
+  at: string;
+  actor: string;
+  amountCents: number;
+  transactionId?: string;
+  note?: string;
+}
+
+export interface ServerAthleteRegistration {
+  id: string;
+  fullName: string;
+  age: number;
+  phone: string;
+  jerseyNumber: number;
+  teamName: string;
+  teamId: string;
+  status: 'pending' | 'approved' | 'declined';
+  acceptedRegulation: boolean;
+  acceptedPrivacy: boolean;
+  goals: number;
+  createdAt: string;
+  paymentStatus: PaymentStatusServer;
+  paymentAmountCents: number;
+  paymentRef: string;
+  paymentTokenHash: string;
+  paymentPayerName?: string;
+  paymentReceiptRef?: string;
+  paymentPayerBank?: string;
+  paymentNotifiedAt?: string;
+  paymentConfirmedAt?: string;
+  paymentConfirmedBy?: string;
+  paymentTransactionId?: string;
+  paymentRejectedAt?: string;
+  paymentRejectedBy?: string;
+  paymentRejectionReason?: string;
+  hasReceipt?: boolean;
+  paymentReceiptStoredFile?: string;
+  paymentReceiptOriginalName?: string;
+  paymentReceiptMime?: string;
+  paymentReceiptUploadedAt?: string;
+  paymentRecoveryRequested?: boolean;
+  paymentRecoveryRequestedAt?: string;
+  paymentRecoveryNote?: string;
+  paymentLinkedManually?: boolean;
+  paymentHistory?: PaymentHistoryEntryServer[];
+}
+
+export interface ServerPaymentConfig {
+  cnpjKey: string;
+  merchantName: string;
+  merchantCity: string;
+  bankName: string;
+  feeCents: number;
+  debitCardEnabled: boolean;
+  checkoutUrl: string;
+  updatedAt: string;
+  updatedBy: string;
+}
+
+export interface ServerRegulationArticle {
+  id: string;
+  title: string;
+  content: string;
+}
+
+export interface ServerSiteSettings {
+  whatsappNumber: string;
+  instagramHandle: string;
+  contactEmail: string;
+  locationVenue: string;
+  regulationTitle: string;
+  regulationSummary: string;
+  regulationUpdatedAt: string;
+  regulationUpdatedBy: string;
+  regulationPdfUrl: string;
+  regulationPdfName: string;
+  regulationPdfDataUrl: string;
+  regulationArticles: ServerRegulationArticle[];
+  contactUpdatedAt: string;
+  contactUpdatedBy: string;
+  kickoffIsoDate: string;
+  kickoffUpdatedAt: string;
+  kickoffUpdatedBy: string;
+}
+
+export interface ValidatedReceiptPayload {
+  buffer: Buffer;
+  mime: 'image/jpeg' | 'image/png' | 'image/webp' | 'application/pdf';
+  ext: 'jpg' | 'png' | 'webp' | 'pdf';
+  originalName: string;
+}
+
+export type StorageMode = 'supabase' | 'local-dev' | 'unconfigured';
+
+export class StorageUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'StorageUnavailableError';
+  }
+}
+
+export class DuplicateTransactionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'DuplicateTransactionError';
+  }
+}
+
+const DEFAULT_FEE_CENTS = 4000;
+
+interface RegistrationRow {
+  id: string;
+  full_name: string;
+  age: number;
+  phone: string;
+  jersey_number: number;
+  team_name: string;
+  team_id: string;
+  status: string;
+  accepted_regulation: boolean;
+  accepted_privacy: boolean;
+  goals: number;
+  created_at: string;
+  payment_status: string;
+  payment_amount_cents: number;
+  payment_ref: string;
+  payment_token_hash: string;
+  payment_payer_name: string | null;
+  payment_receipt_ref: string | null;
+  payment_payer_bank: string | null;
+  payment_notified_at: string | null;
+  payment_confirmed_at: string | null;
+  payment_confirmed_by: string | null;
+  payment_transaction_id: string | null;
+  payment_rejected_at: string | null;
+  payment_rejected_by: string | null;
+  payment_rejection_reason: string | null;
+  has_receipt: boolean;
+  payment_receipt_original_name: string | null;
+  payment_receipt_mime: string | null;
+  payment_receipt_uploaded_at: string | null;
+  payment_recovery_requested: boolean;
+  payment_recovery_requested_at: string | null;
+  payment_recovery_note: string | null;
+  payment_linked_manually: boolean;
+  payment_history: unknown;
+}
+
+function normalizeHistory(raw: unknown): PaymentHistoryEntryServer[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((entry): entry is Record<string, unknown> =>
+      Boolean(entry && typeof entry === 'object'),
+    )
+    .map((entry) => ({
+      id: String(entry.id ?? ''),
+      action:
+        entry.action === 'confirmed' ||
+        entry.action === 'rejected' ||
+        entry.action === 'webhook_confirmed' ||
+        entry.action === 'recovery_requested' ||
+        entry.action === 'manual_linked'
+          ? entry.action
+          : ('notified' as PaymentHistoryActionServer),
+      at: String(entry.at ?? ''),
+      actor: String(entry.actor ?? ''),
+      amountCents:
+        typeof entry.amountCents === 'number' && Number.isFinite(entry.amountCents)
+          ? Math.floor(entry.amountCents)
+          : DEFAULT_FEE_CENTS,
+      transactionId: entry.transactionId ? String(entry.transactionId) : undefined,
+      note: entry.note ? String(entry.note) : undefined,
+    }));
+}
+
+function normalizePaymentStatus(
+  raw: unknown,
+  hasRejectedAt: boolean,
+): PaymentStatusServer {
+  const val = typeof raw === 'string' ? raw.trim() : '';
+  if (val === 'paid' || val === 'PAGO') return 'paid';
+  if (val === 'under_review' || val === 'AGUARDANDO_CONFERENCIA') {
+    return 'under_review';
+  }
+  if (val === 'not_found' || val === 'NAO_LOCALIZADO') return 'not_found';
+  if (hasRejectedAt) return 'not_found';
+  return 'awaiting_payment';
+}
+
+function rowToRegistration(row: RegistrationRow): ServerAthleteRegistration {
+  return {
+    id: String(row.id ?? ''),
+    fullName: String(row.full_name ?? ''),
+    age: Number(row.age ?? 18),
+    phone: String(row.phone ?? ''),
+    jerseyNumber: Number(row.jersey_number ?? 0),
+    teamName: String(row.team_name ?? ''),
+    teamId: String(row.team_id ?? ''),
+    status:
+      row.status === 'approved' || row.status === 'declined'
+        ? row.status
+        : 'pending',
+    acceptedRegulation: Boolean(row.accepted_regulation),
+    acceptedPrivacy: Boolean(row.accepted_privacy),
+    goals: Number(row.goals ?? 0),
+    createdAt: String(row.created_at ?? new Date().toISOString()),
+    paymentStatus: normalizePaymentStatus(
+      row.payment_status,
+      Boolean(row.payment_rejected_at),
+    ),
+    paymentAmountCents:
+      typeof row.payment_amount_cents === 'number' &&
+      Number.isFinite(row.payment_amount_cents) &&
+      row.payment_amount_cents > 0
+        ? Math.floor(row.payment_amount_cents)
+        : DEFAULT_FEE_CENTS,
+    paymentRef: String(row.payment_ref ?? ''),
+    paymentTokenHash: String(row.payment_token_hash ?? ''),
+    paymentPayerName: row.payment_payer_name ?? undefined,
+    paymentReceiptRef: row.payment_receipt_ref ?? undefined,
+    paymentPayerBank: row.payment_payer_bank ?? undefined,
+    paymentNotifiedAt: row.payment_notified_at ?? undefined,
+    paymentConfirmedAt: row.payment_confirmed_at ?? undefined,
+    paymentConfirmedBy: row.payment_confirmed_by ?? undefined,
+    paymentTransactionId: row.payment_transaction_id ?? undefined,
+    paymentRejectedAt: row.payment_rejected_at ?? undefined,
+    paymentRejectedBy: row.payment_rejected_by ?? undefined,
+    paymentRejectionReason: row.payment_rejection_reason ?? undefined,
+    hasReceipt: Boolean(row.has_receipt),
+    paymentReceiptOriginalName: row.payment_receipt_original_name ?? undefined,
+    paymentReceiptMime: row.payment_receipt_mime ?? undefined,
+    paymentReceiptUploadedAt: row.payment_receipt_uploaded_at ?? undefined,
+    paymentRecoveryRequested: Boolean(row.payment_recovery_requested),
+    paymentRecoveryRequestedAt: row.payment_recovery_requested_at ?? undefined,
+    paymentRecoveryNote: row.payment_recovery_note ?? undefined,
+    paymentLinkedManually: Boolean(row.payment_linked_manually),
+    paymentHistory: normalizeHistory(row.payment_history),
+  };
+}
+
+function registrationToRow(item: ServerAthleteRegistration): RegistrationRow {
+  return {
+    id: item.id,
+    full_name: item.fullName,
+    age: item.age,
+    phone: item.phone,
+    jersey_number: item.jerseyNumber,
+    team_name: item.teamName,
+    team_id: item.teamId,
+    status: item.status,
+    accepted_regulation: item.acceptedRegulation,
+    accepted_privacy: item.acceptedPrivacy,
+    goals: item.goals,
+    created_at: item.createdAt,
+    payment_status: item.paymentStatus,
+    payment_amount_cents: item.paymentAmountCents,
+    payment_ref: item.paymentRef,
+    payment_token_hash: item.paymentTokenHash,
+    payment_payer_name: item.paymentPayerName ?? null,
+    payment_receipt_ref: item.paymentReceiptRef ?? null,
+    payment_payer_bank: item.paymentPayerBank ?? null,
+    payment_notified_at: item.paymentNotifiedAt ?? null,
+    payment_confirmed_at: item.paymentConfirmedAt ?? null,
+    payment_confirmed_by: item.paymentConfirmedBy ?? null,
+    payment_transaction_id: item.paymentTransactionId ?? null,
+    payment_rejected_at: item.paymentRejectedAt ?? null,
+    payment_rejected_by: item.paymentRejectedBy ?? null,
+    payment_rejection_reason: item.paymentRejectionReason ?? null,
+    has_receipt: Boolean(item.hasReceipt || item.paymentReceiptStoredFile),
+    payment_receipt_original_name: item.paymentReceiptOriginalName ?? null,
+    payment_receipt_mime: item.paymentReceiptMime ?? null,
+    payment_receipt_uploaded_at: item.paymentReceiptUploadedAt ?? null,
+    payment_recovery_requested: Boolean(item.paymentRecoveryRequested),
+    payment_recovery_requested_at: item.paymentRecoveryRequestedAt ?? null,
+    payment_recovery_note: item.paymentRecoveryNote ?? null,
+    payment_linked_manually: Boolean(item.paymentLinkedManually),
+    payment_history: Array.isArray(item.paymentHistory)
+      ? item.paymentHistory.slice(0, 50)
+      : [],
+  };
+}
+
+export function createRoyalCupStorage(options: {
+  rootDir: string;
+  isProduction: boolean;
+}) {
+  const registrationsPath = path.resolve(
+    options.rootDir,
+    '.royal-cup-registrations.json',
+  );
+  const paymentConfigPath = path.resolve(
+    options.rootDir,
+    '.royal-cup-payment-config.json',
+  );
+  const settingsPath = path.resolve(
+    options.rootDir,
+    '.royal-cup-settings.json',
+  );
+  const receiptsDir = path.resolve(options.rootDir, '.royal-cup-receipts');
+
+  const supabaseUrl = process.env.SUPABASE_URL?.trim() || '';
+  const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() || '';
+  const hasSupabase = Boolean(supabaseUrl && supabaseServiceKey);
+
+  const supabase: SupabaseClient | null = hasSupabase
+    ? createClient(supabaseUrl, supabaseServiceKey, {
+        auth: {
+          autoRefreshToken: false,
+          persistSession: false,
+          detectSessionInUrl: false,
+        },
+      })
+    : null;
+
+  const mode: StorageMode = supabase
+    ? 'supabase'
+    : options.isProduction
+      ? 'unconfigured'
+      : 'local-dev';
+
+  function requireConfigured(): void {
+    if (mode === 'unconfigured') {
+      throw new StorageUnavailableError(
+        'Banco de dados Supabase não configurado no servidor. Defina SUPABASE_URL e SUPABASE_SERVICE_ROLE_KEY.',
+      );
+    }
+  }
+
+  function resolveConfinedReceiptPath(storedFile: string): string | null {
+    if (
+      !storedFile ||
+      storedFile.includes('/') ||
+      storedFile.includes('\\') ||
+      !/^[a-zA-Z0-9._-]+$/.test(storedFile)
+    ) {
+      return null;
+    }
+    const resolved = path.resolve(receiptsDir, storedFile);
+    if (!resolved.startsWith(receiptsDir + path.sep)) return null;
+    return resolved;
+  }
+
+  function removeLocalReceiptFile(storedFile?: string): void {
+    if (!storedFile) return;
+    const resolved = resolveConfinedReceiptPath(storedFile);
+    if (!resolved) return;
+    try {
+      if (fs.existsSync(resolved)) fs.unlinkSync(resolved);
+    } catch {
+      // Ignore best-effort cleanup error
+    }
+  }
+
+  function readLocalRegistrations(): ServerAthleteRegistration[] {
+    try {
+      if (!fs.existsSync(registrationsPath)) return [];
+      const raw = fs.readFileSync(registrationsPath, 'utf8');
+      const parsed = JSON.parse(raw) as unknown;
+      if (!Array.isArray(parsed)) return [];
+      return (parsed as Partial<ServerAthleteRegistration>[]).map((item) => ({
+        id: String(item.id ?? ''),
+        fullName: String(item.fullName ?? ''),
+        age: Number(item.age ?? 18),
+        phone: String(item.phone ?? ''),
+        jerseyNumber: Number(item.jerseyNumber ?? 0),
+        teamName: String(item.teamName ?? ''),
+        teamId: String(item.teamId ?? ''),
+        status:
+          item.status === 'approved' || item.status === 'declined'
+            ? item.status
+            : 'pending',
+        acceptedRegulation: Boolean(item.acceptedRegulation),
+        acceptedPrivacy: Boolean(item.acceptedPrivacy),
+        goals: Number(item.goals ?? 0),
+        createdAt: String(item.createdAt ?? new Date().toISOString()),
+        paymentStatus: normalizePaymentStatus(
+          item.paymentStatus,
+          Boolean(item.paymentRejectedAt),
+        ),
+        paymentAmountCents:
+          typeof item.paymentAmountCents === 'number' &&
+          Number.isFinite(item.paymentAmountCents) &&
+          item.paymentAmountCents > 0
+            ? Math.floor(item.paymentAmountCents)
+            : DEFAULT_FEE_CENTS,
+        paymentRef: String(item.paymentRef ?? ''),
+        paymentTokenHash: String(item.paymentTokenHash ?? ''),
+        paymentPayerName: item.paymentPayerName
+          ? String(item.paymentPayerName)
+          : undefined,
+        paymentReceiptRef: item.paymentReceiptRef
+          ? String(item.paymentReceiptRef)
+          : undefined,
+        paymentPayerBank: item.paymentPayerBank
+          ? String(item.paymentPayerBank)
+          : undefined,
+        paymentNotifiedAt: item.paymentNotifiedAt
+          ? String(item.paymentNotifiedAt)
+          : undefined,
+        paymentConfirmedAt: item.paymentConfirmedAt
+          ? String(item.paymentConfirmedAt)
+          : undefined,
+        paymentConfirmedBy: item.paymentConfirmedBy
+          ? String(item.paymentConfirmedBy)
+          : undefined,
+        paymentTransactionId: item.paymentTransactionId
+          ? String(item.paymentTransactionId)
+          : undefined,
+        paymentRejectedAt: item.paymentRejectedAt
+          ? String(item.paymentRejectedAt)
+          : undefined,
+        paymentRejectedBy: item.paymentRejectedBy
+          ? String(item.paymentRejectedBy)
+          : undefined,
+        paymentRejectionReason: item.paymentRejectionReason
+          ? String(item.paymentRejectionReason)
+          : undefined,
+        hasReceipt: Boolean(item.hasReceipt || item.paymentReceiptStoredFile),
+        paymentReceiptStoredFile: item.paymentReceiptStoredFile
+          ? String(item.paymentReceiptStoredFile)
+          : undefined,
+        paymentReceiptOriginalName: item.paymentReceiptOriginalName
+          ? String(item.paymentReceiptOriginalName)
+          : undefined,
+        paymentReceiptMime: item.paymentReceiptMime
+          ? String(item.paymentReceiptMime)
+          : undefined,
+        paymentReceiptUploadedAt: item.paymentReceiptUploadedAt
+          ? String(item.paymentReceiptUploadedAt)
+          : undefined,
+        paymentRecoveryRequested: Boolean(item.paymentRecoveryRequested),
+        paymentRecoveryRequestedAt: item.paymentRecoveryRequestedAt
+          ? String(item.paymentRecoveryRequestedAt)
+          : undefined,
+        paymentRecoveryNote: item.paymentRecoveryNote
+          ? String(item.paymentRecoveryNote)
+          : undefined,
+        paymentLinkedManually: Boolean(item.paymentLinkedManually),
+        paymentHistory: normalizeHistory(item.paymentHistory),
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  function writeLocalRegistrations(items: ServerAthleteRegistration[]): void {
+    fs.writeFileSync(registrationsPath, JSON.stringify(items, null, 2), {
+      mode: 0o600,
+      encoding: 'utf8',
+    });
+  }
+
+  return {
+    getStorageMode(): StorageMode {
+      return mode;
+    },
+
+    async checkHealth(): Promise<{ connected: boolean; storage: StorageMode }> {
+      if (mode === 'unconfigured') {
+        return { connected: false, storage: 'unconfigured' };
+      }
+      if (mode === 'local-dev') {
+        return { connected: true, storage: 'local-dev' };
+      }
+      if (!supabase) {
+        return { connected: false, storage: 'unconfigured' };
+      }
+      try {
+        const { error } = await supabase
+          .from('registrations')
+          .select('id', { count: 'exact', head: true });
+        return { connected: !error, storage: 'supabase' };
+      } catch {
+        return { connected: false, storage: 'supabase' };
+      }
+    },
+
+    async listRegistrations(): Promise<ServerAthleteRegistration[]> {
+      requireConfigured();
+      if (mode === 'local-dev') {
+        return readLocalRegistrations();
+      }
+      const { data, error } = await supabase!
+        .from('registrations')
+        .select('*')
+        .order('created_at', { ascending: false });
+      if (error) {
+        throw new StorageUnavailableError(
+          'Falha ao consultar inscrições no banco de dados.',
+        );
+      }
+      return (data as RegistrationRow[]).map(rowToRegistration);
+    },
+
+    async findRegistrationById(
+      id: string,
+    ): Promise<ServerAthleteRegistration | null> {
+      requireConfigured();
+      if (mode === 'local-dev') {
+        return readLocalRegistrations().find((r) => r.id === id) ?? null;
+      }
+      const { data, error } = await supabase!
+        .from('registrations')
+        .select('*')
+        .eq('id', id)
+        .maybeSingle();
+      if (error) {
+        throw new StorageUnavailableError(
+          'Falha ao localizar inscrição no banco de dados.',
+        );
+      }
+      return data ? rowToRegistration(data as RegistrationRow) : null;
+    },
+
+    async insertRegistration(entry: ServerAthleteRegistration): Promise<void> {
+      requireConfigured();
+      if (mode === 'local-dev') {
+        const existing = readLocalRegistrations();
+        writeLocalRegistrations([entry, ...existing]);
+        return;
+      }
+      const { error } = await supabase!
+        .from('registrations')
+        .insert(registrationToRow(entry));
+      if (error) {
+        if (error.code === '23505') {
+          throw new DuplicateTransactionError(
+            'Registro duplicado detectado no banco de dados.',
+          );
+        }
+        throw new StorageUnavailableError(
+          'Falha ao salvar inscrição no banco de dados.',
+        );
+      }
+    },
+
+    async updateRegistration(entry: ServerAthleteRegistration): Promise<void> {
+      requireConfigured();
+      if (mode === 'local-dev') {
+        const existing = readLocalRegistrations();
+        const idx = existing.findIndex((item) => item.id === entry.id);
+        if (idx === -1) return;
+        existing[idx] = entry;
+        writeLocalRegistrations(existing);
+        return;
+      }
+      const row = registrationToRow(entry);
+      const { error } = await supabase!
+        .from('registrations')
+        .update(row)
+        .eq('id', entry.id);
+      if (error) {
+        if (
+          error.code === '23514' &&
+          entry.paymentStatus === 'not_found' &&
+          entry.paymentRejectedAt
+        ) {
+          // Graceful compatibility if an existing Supabase table hasn't updated its CHECK constraint yet
+          const fallbackRow: RegistrationRow = {
+            ...row,
+            payment_status: 'awaiting_payment',
+          };
+          const fallbackRes = await supabase!
+            .from('registrations')
+            .update(fallbackRow)
+            .eq('id', entry.id);
+          if (!fallbackRes.error) {
+            return;
+          }
+        }
+        if (error.code === '23505') {
+          throw new DuplicateTransactionError(
+            'Este identificador de transação Pix já está vinculado a outra inscrição.',
+          );
+        }
+        throw new StorageUnavailableError(
+          'Falha ao atualizar inscrição no banco de dados.',
+        );
+      }
+    },
+
+    async deleteRegistrationById(id: string): Promise<void> {
+      requireConfigured();
+      if (mode === 'local-dev') {
+        const existing = readLocalRegistrations();
+        const target = existing.find((item) => item.id === id);
+        if (target?.paymentReceiptStoredFile) {
+          removeLocalReceiptFile(target.paymentReceiptStoredFile);
+        }
+        writeLocalRegistrations(existing.filter((item) => item.id !== id));
+        return;
+      }
+      // ON DELETE CASCADE on payment_receipts removes the private receipt automatically
+      const { error } = await supabase!
+        .from('registrations')
+        .delete()
+        .eq('id', id);
+      if (error) {
+        throw new StorageUnavailableError(
+          'Falha ao remover inscrição no banco de dados.',
+        );
+      }
+    },
+
+    async saveReceipt(
+      registrationId: string,
+      receipt: ValidatedReceiptPayload,
+      previousLocalStoredFile?: string,
+    ): Promise<string | undefined> {
+      requireConfigured();
+      if (mode === 'local-dev') {
+        fs.mkdirSync(receiptsDir, { recursive: true, mode: 0o700 });
+        const storedFile = `rcpt_${crypto.randomBytes(12).toString('hex')}.${receipt.ext}`;
+        const resolved = resolveConfinedReceiptPath(storedFile);
+        if (!resolved) {
+          throw new Error('Falha ao definir caminho seguro do comprovante.');
+        }
+        fs.writeFileSync(resolved, receipt.buffer, { mode: 0o600 });
+        if (previousLocalStoredFile && previousLocalStoredFile !== storedFile) {
+          removeLocalReceiptFile(previousLocalStoredFile);
+        }
+        return storedFile;
+      }
+
+      const { error } = await supabase!.from('payment_receipts').upsert(
+        {
+          registration_id: registrationId,
+          original_name: receipt.originalName,
+          mime_type: receipt.mime,
+          file_base64: receipt.buffer.toString('base64'),
+          size_bytes: receipt.buffer.length,
+          uploaded_at: new Date().toISOString(),
+        },
+        { onConflict: 'registration_id' },
+      );
+      if (error) {
+        throw new StorageUnavailableError(
+          'Falha ao armazenar comprovante privado no banco de dados.',
+        );
+      }
+      return undefined;
+    },
+
+    async loadReceipt(
+      registration: ServerAthleteRegistration,
+    ): Promise<{ buffer: Buffer; mime: string; originalName: string } | null> {
+      requireConfigured();
+      if (mode === 'local-dev') {
+        if (!registration.paymentReceiptStoredFile) return null;
+        const resolved = resolveConfinedReceiptPath(
+          registration.paymentReceiptStoredFile,
+        );
+        if (!resolved || !fs.existsSync(resolved)) return null;
+        return {
+          buffer: fs.readFileSync(resolved),
+          mime: registration.paymentReceiptMime || 'application/octet-stream',
+          originalName: registration.paymentReceiptOriginalName || 'comprovante',
+        };
+      }
+
+      const { data, error } = await supabase!
+        .from('payment_receipts')
+        .select('original_name, mime_type, file_base64')
+        .eq('registration_id', registration.id)
+        .maybeSingle();
+      if (error || !data) return null;
+      const row = data as {
+        original_name: string;
+        mime_type: string;
+        file_base64: string;
+      };
+      return {
+        buffer: Buffer.from(row.file_base64, 'base64'),
+        mime: row.mime_type || 'application/octet-stream',
+        originalName: row.original_name || 'comprovante',
+      };
+    },
+
+    async readSiteSettings(): Promise<Partial<ServerSiteSettings>> {
+      if (mode === 'unconfigured') return {};
+      if (mode === 'local-dev') {
+        try {
+          if (!fs.existsSync(settingsPath)) return {};
+          const parsed = JSON.parse(
+            fs.readFileSync(settingsPath, 'utf8'),
+          ) as unknown;
+          return parsed && typeof parsed === 'object'
+            ? (parsed as Partial<ServerSiteSettings>)
+            : {};
+        } catch {
+          return {};
+        }
+      }
+      try {
+        const { data, error } = await supabase!
+          .from('site_settings')
+          .select('settings_json')
+          .eq('id', 'default')
+          .maybeSingle();
+        if (error || !data) return {};
+        const json = (data as { settings_json?: unknown }).settings_json;
+        return json && typeof json === 'object'
+          ? (json as Partial<ServerSiteSettings>)
+          : {};
+      } catch {
+        return {};
+      }
+    },
+
+    async writeSiteSettings(
+      settings: Partial<ServerSiteSettings>,
+    ): Promise<void> {
+      requireConfigured();
+      if (mode === 'local-dev') {
+        fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2), {
+          mode: 0o600,
+          encoding: 'utf8',
+        });
+        return;
+      }
+      const { error } = await supabase!.from('site_settings').upsert(
+        {
+          id: 'default',
+          settings_json: settings,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'id' },
+      );
+      if (error) {
+        throw new StorageUnavailableError(
+          'Falha ao salvar configurações no banco de dados.',
+        );
+      }
+    },
+
+    async readPaymentConfig(): Promise<Partial<ServerPaymentConfig>> {
+      if (mode === 'unconfigured') return {};
+      if (mode === 'local-dev') {
+        try {
+          if (!fs.existsSync(paymentConfigPath)) return {};
+          const parsed = JSON.parse(
+            fs.readFileSync(paymentConfigPath, 'utf8'),
+          ) as unknown;
+          return parsed && typeof parsed === 'object'
+            ? (parsed as Partial<ServerPaymentConfig>)
+            : {};
+        } catch {
+          return {};
+        }
+      }
+      try {
+        const { data, error } = await supabase!
+          .from('payment_config')
+          .select('config_json')
+          .eq('id', 'default')
+          .maybeSingle();
+        if (error || !data) return {};
+        const json = (data as { config_json?: unknown }).config_json;
+        return json && typeof json === 'object'
+          ? (json as Partial<ServerPaymentConfig>)
+          : {};
+      } catch {
+        return {};
+      }
+    },
+
+    async writePaymentConfig(config: ServerPaymentConfig): Promise<void> {
+      requireConfigured();
+      if (mode === 'local-dev') {
+        fs.writeFileSync(paymentConfigPath, JSON.stringify(config, null, 2), {
+          mode: 0o600,
+          encoding: 'utf8',
+        });
+        return;
+      }
+      const { error } = await supabase!.from('payment_config').upsert(
+        {
+          id: 'default',
+          config_json: config,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'id' },
+      );
+      if (error) {
+        throw new StorageUnavailableError(
+          'Falha ao salvar configuração de pagamento no banco de dados.',
+        );
+      }
+    },
+  };
+}
