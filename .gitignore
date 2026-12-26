@@ -10,3 +10,4 @@ coverage/
 .royal-cup-registrations.json
 .royal-cup-payment-config.json
 .royal-cup-settings.json
+.royal-cup-receipts/

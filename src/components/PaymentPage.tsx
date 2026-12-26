@@ -1,18 +1,23 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
+  AlertCircle,
+  ArrowDown,
   ArrowLeft,
   Building2,
   Check,
   CheckCircle2,
+  ClipboardCheck,
   Clock,
   Copy,
   CreditCard,
   ExternalLink,
   Lock,
+  Paperclip,
   QrCode,
   RefreshCw,
   Search,
   ShieldCheck,
+  Upload,
 } from 'lucide-react';
 import type {
   PaymentCheckoutSession,
@@ -35,7 +40,26 @@ interface PaymentStatusMeta {
   paymentNotifiedAt?: string | null;
   paymentRejectedAt?: string | null;
   paymentRejectionReason?: string | null;
+  hasReceipt?: boolean;
+  paymentReceiptOriginalName?: string | null;
+  paymentRecoveryRequested?: boolean;
+  paymentRecoveryRequestedAt?: string | null;
+  bankIntegrationConfigured?: boolean;
 }
+
+interface ReceiptUploadPayload {
+  name: string;
+  type: string;
+  dataUrl: string;
+}
+
+const ALLOWED_RECEIPT_TYPES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'application/pdf',
+]);
+const MAX_RECEIPT_BYTES = 4 * 1024 * 1024; // 4 MB
 
 interface PaymentPageProps {
   open: boolean;
@@ -94,6 +118,7 @@ export function PaymentPage({
     merchantName?: string;
     merchantCity?: string;
     bankName?: string;
+    bankIntegrationConfigured?: boolean;
   } | null>(null);
   const [secondsLeft, setSecondsLeft] = useState<number>(QR_REFRESH_SECONDS);
   const [refreshingQr, setRefreshingQr] = useState(false);
@@ -107,8 +132,22 @@ export function PaymentPage({
   const [receiptRef, setReceiptRef] = useState('');
   const [payerBank, setPayerBank] = useState('');
   const [notifying, setNotifying] = useState(false);
+  const [checkingBankStatus, setCheckingBankStatus] = useState(false);
   const [notifyError, setNotifyError] = useState('');
   const [notifySuccess, setNotifySuccess] = useState(false);
+  const [notifyReceiptFile, setNotifyReceiptFile] =
+    useState<ReceiptUploadPayload | null>(null);
+
+  const [recoveryOpen, setRecoveryOpen] = useState(false);
+  const [recoveryPayerName, setRecoveryPayerName] = useState('');
+  const [recoveryPayerBank, setRecoveryPayerBank] = useState('');
+  const [recoveryEndToEndId, setRecoveryEndToEndId] = useState('');
+  const [recoveryNote, setRecoveryNote] = useState('');
+  const [recoveryReceiptFile, setRecoveryReceiptFile] =
+    useState<ReceiptUploadPayload | null>(null);
+  const [recoverySubmitting, setRecoverySubmitting] = useState(false);
+  const [recoveryError, setRecoveryError] = useState('');
+  const [recoverySuccessMsg, setRecoverySuccessMsg] = useState('');
 
   const [lookupName, setLookupName] = useState('');
   const [lookupTeam, setLookupTeam] = useState('');
@@ -215,6 +254,18 @@ export function PaymentPage({
   );
   const paymentStatus: PaymentStatus =
     session?.paymentStatus ?? 'awaiting_payment';
+  const bankIntegrationConfigured = Boolean(
+    serverQrMeta?.bankIntegrationConfigured ??
+      session?.bankIntegrationConfigured ??
+      publicConfig?.bankIntegrationConfigured ??
+      false,
+  );
+  const isActivelyLocating =
+    checkingBankStatus ||
+    (bankIntegrationConfigured && paymentStatus === 'under_review');
+  const isManualConferenceActive =
+    paymentStatus === 'under_review' ||
+    (notifySuccess && paymentStatus !== 'paid');
 
   const fetchLatestQrCode = useCallback(
     async (showNotice = false) => {
@@ -251,6 +302,7 @@ export function PaymentPage({
           merchantName?: string;
           merchantCity?: string;
           bankName?: string;
+          bankIntegrationConfigured?: boolean;
           remainingSeconds?: number;
           txId?: string;
         };
@@ -272,6 +324,7 @@ export function PaymentPage({
             merchantName: data.merchantName,
             merchantCity: data.merchantCity,
             bankName: data.bankName,
+            bankIntegrationConfigured: Boolean(data.bankIntegrationConfigured),
           });
           setQrImgFailed(false);
           setQrPngVersion((v) => v + 1);
@@ -342,6 +395,12 @@ export function PaymentPage({
     setPayerName('');
     setReceiptRef('');
     setPayerBank('');
+    setNotifyReceiptFile(null);
+    setRecoveryError('');
+    setRecoverySuccessMsg('');
+    setRecoveryReceiptFile(null);
+    setRecoveryEndToEndId('');
+    setRecoveryNote('');
   }, [session?.registrationId, session?.paymentStatus]);
 
   // Live status check every 4 seconds while waiting for bank/organizer confirmation
@@ -369,6 +428,11 @@ export function PaymentPage({
           paymentTransactionId?: string | null;
           paymentRejectedAt?: string | null;
           paymentRejectionReason?: string | null;
+          hasReceipt?: boolean;
+          paymentReceiptOriginalName?: string | null;
+          paymentRecoveryRequested?: boolean;
+          paymentRecoveryRequestedAt?: string | null;
+          bankIntegrationConfigured?: boolean;
         };
         if (cancelled || !data.ok || !data.paymentStatus) return;
 
@@ -378,7 +442,14 @@ export function PaymentPage({
           (data.paymentTransactionId || undefined) !== session.paymentTransactionId ||
           (data.paymentRejectedAt || undefined) !== session.paymentRejectedAt ||
           (data.paymentRejectionReason || undefined) !==
-            session.paymentRejectionReason;
+            session.paymentRejectionReason ||
+          Boolean(data.hasReceipt) !== Boolean(session.hasReceipt) ||
+          Boolean(data.paymentRecoveryRequested) !==
+            Boolean(session.paymentRecoveryRequested) ||
+          (data.paymentRecoveryRequestedAt || undefined) !==
+            session.paymentRecoveryRequestedAt ||
+          (typeof data.bankIntegrationConfigured === 'boolean' &&
+            data.bankIntegrationConfigured !== session.bankIntegrationConfigured);
 
         if (changed) {
           if (data.paymentStatus === 'awaiting_payment') {
@@ -390,6 +461,14 @@ export function PaymentPage({
             paymentTransactionId: data.paymentTransactionId ?? null,
             paymentRejectedAt: data.paymentRejectedAt ?? null,
             paymentRejectionReason: data.paymentRejectionReason ?? null,
+            hasReceipt: Boolean(data.hasReceipt),
+            paymentReceiptOriginalName: data.paymentReceiptOriginalName ?? null,
+            paymentRecoveryRequested: Boolean(data.paymentRecoveryRequested),
+            paymentRecoveryRequestedAt: data.paymentRecoveryRequestedAt ?? null,
+            bankIntegrationConfigured:
+              typeof data.bankIntegrationConfigured === 'boolean'
+                ? data.bankIntegrationConfigured
+                : undefined,
           });
         }
       } catch {
@@ -471,6 +550,45 @@ export function PaymentPage({
     }
   }
 
+  function handleReceiptFilePick(
+    event: ChangeEvent<HTMLInputElement>,
+    target: 'notify' | 'recovery',
+  ) {
+    const setErr = target === 'notify' ? setNotifyError : setRecoveryError;
+    const setFile =
+      target === 'notify' ? setNotifyReceiptFile : setRecoveryReceiptFile;
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+
+    if (!ALLOWED_RECEIPT_TYPES.has(file.type)) {
+      setErr('Formato inválido. Envie JPG, PNG, WEBP ou PDF.');
+      return;
+    }
+    if (file.size > MAX_RECEIPT_BYTES) {
+      setErr('O arquivo do comprovante deve ter no máximo 4 MB.');
+      return;
+    }
+    setErr('');
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+      if (!dataUrl) {
+        setErr('Não foi possível ler o arquivo selecionado.');
+        return;
+      }
+      setFile({
+        name: file.name,
+        type: file.type,
+        dataUrl,
+      });
+    };
+    reader.onerror = () => {
+      setErr('Erro ao carregar o arquivo. Tente novamente.');
+    };
+    reader.readAsDataURL(file);
+  }
+
   async function handleNotifyPayment(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!session || !session.paymentToken) return;
@@ -500,6 +618,7 @@ export function PaymentPage({
             payerName: cleanPayer,
             receiptRef: cleanRef,
             payerBank: cleanBank,
+            receiptFile: notifyReceiptFile ?? undefined,
           }),
         },
       );
@@ -509,6 +628,9 @@ export function PaymentPage({
         paymentNotifiedAt?: string | null;
         paymentConfirmedAt?: string | null;
         paymentTransactionId?: string | null;
+        hasReceipt?: boolean;
+        paymentReceiptOriginalName?: string | null;
+        bankIntegrationConfigured?: boolean;
         error?: string;
       };
       if (!response.ok || !data.ok) {
@@ -517,6 +639,8 @@ export function PaymentPage({
         );
         return;
       }
+      const hasBankIntegration = Boolean(data.bankIntegrationConfigured);
+      setNotifyReceiptFile(null);
       setNotifySuccess(data.paymentStatus !== 'paid');
       onStatusUpdated(
         session.registrationId,
@@ -527,12 +651,147 @@ export function PaymentPage({
           paymentTransactionId: data.paymentTransactionId ?? null,
           paymentRejectedAt: null,
           paymentRejectionReason: null,
+          hasReceipt: Boolean(data.hasReceipt),
+          paymentReceiptOriginalName: data.paymentReceiptOriginalName ?? null,
+          bankIntegrationConfigured: hasBankIntegration,
         },
       );
+
+      // Only query real bank webhook status when an official PSP integration is configured.
+      // Never simulate a bank lookup when no integration exists.
+      if (hasBankIntegration && data.paymentStatus !== 'paid') {
+        setCheckingBankStatus(true);
+        try {
+          const refQuery = session.refCode
+            ? `?ref=${encodeURIComponent(session.refCode)}`
+            : '';
+          const statusRes = await fetch(
+            `/api/payments/${encodeURIComponent(session.registrationId)}/status${refQuery}`,
+            { cache: 'no-store' },
+          );
+          if (statusRes.ok) {
+            const statusData = (await statusRes.json()) as {
+              ok?: boolean;
+              paymentStatus?: PaymentStatus;
+              paymentConfirmedAt?: string | null;
+              paymentTransactionId?: string | null;
+              paymentNotifiedAt?: string | null;
+              hasReceipt?: boolean;
+              paymentReceiptOriginalName?: string | null;
+              bankIntegrationConfigured?: boolean;
+            };
+            if (statusData.ok && statusData.paymentStatus) {
+              onStatusUpdated(
+                session.registrationId,
+                statusData.paymentStatus,
+                {
+                  paymentNotifiedAt: statusData.paymentNotifiedAt ?? null,
+                  paymentConfirmedAt: statusData.paymentConfirmedAt ?? null,
+                  paymentTransactionId: statusData.paymentTransactionId ?? null,
+                  hasReceipt: Boolean(statusData.hasReceipt),
+                  paymentReceiptOriginalName:
+                    statusData.paymentReceiptOriginalName ?? null,
+                  bankIntegrationConfigured: Boolean(
+                    statusData.bankIntegrationConfigured,
+                  ),
+                },
+              );
+            }
+          }
+        } finally {
+          setCheckingBankStatus(false);
+        }
+      }
     } catch {
       setNotifyError('Erro de conexão ao enviar aviso. Tente novamente.');
     } finally {
       setNotifying(false);
+    }
+  }
+
+  async function handleSubmitRecovery(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!session) return;
+
+    const cleanEndToEnd = recoveryEndToEndId.trim();
+    const cleanNote = recoveryNote.trim();
+    if (!cleanEndToEnd && !cleanNote && !recoveryReceiptFile) {
+      setRecoveryError(
+        'Informe o EndToEnd ID, descreva o pagamento ou anexe o comprovante Pix.',
+      );
+      return;
+    }
+
+    setRecoveryError('');
+    setRecoverySuccessMsg('');
+    setRecoverySubmitting(true);
+    try {
+      const response = await fetch(
+        `/api/payments/${encodeURIComponent(session.registrationId)}/recovery`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            paymentToken: session.paymentToken || undefined,
+            refCode: session.refCode,
+            fullName: session.athleteName,
+            teamName: session.teamName,
+            payerName: recoveryPayerName.trim(),
+            payerBank: recoveryPayerBank.trim(),
+            endToEndId: cleanEndToEnd,
+            note: cleanNote,
+            receiptFile: recoveryReceiptFile ?? undefined,
+          }),
+        },
+      );
+      const data = (await response.json()) as {
+        ok?: boolean;
+        paymentStatus?: PaymentStatus;
+        paymentNotifiedAt?: string | null;
+        paymentConfirmedAt?: string | null;
+        paymentTransactionId?: string | null;
+        hasReceipt?: boolean;
+        paymentReceiptOriginalName?: string | null;
+        paymentRecoveryRequested?: boolean;
+        paymentRecoveryRequestedAt?: string | null;
+        error?: string;
+      };
+      if (!response.ok || !data.ok) {
+        setRecoveryError(
+          data.error ||
+            'Não foi possível registrar sua solicitação de recuperação.',
+        );
+        return;
+      }
+
+      setRecoverySuccessMsg(
+        'Solicitação registrada com segurança! Não é necessário pagar novamente — a organização conferirá o extrato bancário.',
+      );
+      setRecoveryReceiptFile(null);
+      setRecoveryEndToEndId('');
+      setRecoveryNote('');
+      setNotifySuccess(data.paymentStatus !== 'paid');
+      onStatusUpdated(
+        session.registrationId,
+        data.paymentStatus ?? 'under_review',
+        {
+          paymentNotifiedAt: data.paymentNotifiedAt ?? null,
+          paymentConfirmedAt: data.paymentConfirmedAt ?? null,
+          paymentTransactionId: data.paymentTransactionId ?? null,
+          paymentRejectedAt: null,
+          paymentRejectionReason: null,
+          hasReceipt: Boolean(data.hasReceipt),
+          paymentReceiptOriginalName: data.paymentReceiptOriginalName ?? null,
+          paymentRecoveryRequested: true,
+          paymentRecoveryRequestedAt: data.paymentRecoveryRequestedAt ?? null,
+        },
+      );
+    } catch {
+      setRecoveryError(
+        'Erro de conexão ao enviar solicitação. Tente novamente.',
+      );
+    } finally {
+      setRecoverySubmitting(false);
     }
   }
 
@@ -632,11 +891,30 @@ export function PaymentPage({
                     <p className="text-[11px] font-semibold tracking-[0.06em] text-gold-700 uppercase">
                       Status do pagamento
                     </p>
-                    <p className="mt-1 inline-flex items-center gap-1.5 text-sm font-bold text-gold-800">
+                    <p
+                      className={`mt-1 inline-flex items-center gap-1.5 text-sm font-bold ${
+                        paymentStatus === 'paid'
+                          ? 'text-emerald-700'
+                          : paymentStatus === 'under_review'
+                            ? 'text-orange-600'
+                            : 'text-gold-800'
+                      }`}
+                    >
                       {paymentStatus === 'paid' ? (
-                        <CheckCircle2 className="h-4 w-4 shrink-0 text-gold-700" aria-hidden="true" />
+                        <CheckCircle2
+                          className="h-4 w-4 shrink-0 text-emerald-600"
+                          aria-hidden="true"
+                        />
+                      ) : paymentStatus === 'under_review' ? (
+                        <ClipboardCheck
+                          className="h-4 w-4 shrink-0 text-orange-500"
+                          aria-hidden="true"
+                        />
                       ) : (
-                        <Clock className="h-4 w-4 shrink-0 text-gold-600" aria-hidden="true" />
+                        <Clock
+                          className="h-4 w-4 shrink-0 text-gold-600"
+                          aria-hidden="true"
+                        />
                       )}
                       <span>{PAYMENT_STATUS_LABEL[paymentStatus]}</span>
                     </p>
@@ -771,10 +1049,227 @@ export function PaymentPage({
             )}
           </section>
 
-          {/* Main Grid: Rotating 5-Minute Pix QR Code + Debit Card + Manual Confirmation */}
-          <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-            <section className="royal-panel rounded-2xl p-6 sm:p-7 lg:col-span-7 space-y-6">
-              <div className="flex flex-wrap items-center justify-between gap-2">
+          {paymentStatus === 'paid' && session ? (
+            /* Centered Confirmation Screen — hides all QR Code / Pix charge controls */
+            <section
+              role="status"
+              aria-live="polite"
+              className="mx-auto max-w-2xl rounded-3xl border border-emerald-500/45 bg-[#141414] p-7 text-center text-white shadow-2xl sm:p-10 space-y-6"
+            >
+              <div className="mx-auto flex h-20 w-20 items-center justify-center rounded-full border-2 border-emerald-400/70 bg-emerald-500/15">
+                <CheckCircle2
+                  className="h-11 w-11 text-emerald-400"
+                  aria-hidden="true"
+                />
+              </div>
+
+              <div className="space-y-3">
+                <h2 className="font-display text-3xl font-bold tracking-tight text-emerald-400 sm:text-4xl">
+                  Pagamento confirmado!
+                </h2>
+                <p className="text-lg font-bold text-white">
+                  Inscrição concluída com sucesso.
+                </p>
+                <p className="mx-auto max-w-lg text-sm leading-relaxed text-zinc-300">
+                  Seu pagamento de{' '}
+                  <strong className="font-mono font-bold text-white">
+                    {formatBRL(amountCents)}
+                  </strong>{' '}
+                  foi recebido e sua participação na Royal Cup POA está
+                  oficialmente confirmada.
+                </p>
+                <p className="pt-1 text-base font-medium text-zinc-400">
+                  Nos vemos em campo! ⚽
+                </p>
+              </div>
+
+              <div className="mx-auto max-w-md rounded-2xl border border-white/10 bg-[#1c1c1c] p-4 text-left text-xs text-zinc-300 space-y-2">
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-zinc-400">Atleta</span>
+                  <strong className="truncate font-semibold text-white">
+                    {session.athleteName}
+                  </strong>
+                </div>
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-zinc-400">Equipe</span>
+                  <strong className="truncate font-semibold text-white">
+                    {session.teamName}
+                  </strong>
+                </div>
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-zinc-400">Status</span>
+                  <strong className="font-semibold text-emerald-400">
+                    {PAYMENT_STATUS_LABEL.paid}
+                  </strong>
+                </div>
+                {session.paymentConfirmedAt && (
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-zinc-400">Confirmado em</span>
+                    <span className="font-mono text-white">
+                      {formatDateTimeBR(session.paymentConfirmedAt)}
+                    </span>
+                  </div>
+                )}
+                {session.paymentTransactionId && (
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="shrink-0 text-zinc-400">
+                      ID da transação
+                    </span>
+                    <span className="truncate font-mono text-white">
+                      {session.paymentTransactionId}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <div className="pt-2">
+                <button
+                  type="button"
+                  onClick={onBackToSite}
+                  className="gold-metallic-btn inline-flex min-h-[48px] cursor-pointer items-center justify-center gap-2 rounded-xl px-8 py-3 text-sm font-bold tracking-[0.04em]"
+                >
+                  <span>Voltar ao início</span>
+                </button>
+              </div>
+            </section>
+          ) : (
+            <>
+              {/* Visual Payment Flow Tracker matching reference diagram */}
+              <section
+                aria-label="Como funciona a confirmação do pagamento Pix"
+                className="rounded-3xl border border-gold-500/35 bg-[#141414] p-5 text-white shadow-xl sm:p-7"
+              >
+                <div className="space-y-4">
+                  {/* Step 1: Athlete makes Pix */}
+                  <div className="flex items-start gap-3.5">
+                    <div className="mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-gold-400/35 bg-white/5 text-white">
+                      <QrCode className="h-5 w-5" aria-hidden="true" />
+                    </div>
+                    <div>
+                      <p className="font-display text-base font-bold text-white sm:text-lg">
+                        Atleta realiza o Pix
+                      </p>
+                      <p className="text-xs text-zinc-400 sm:text-sm">
+                        {formatBRL(amountCents)} diretamente na conta {bankName}.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="pl-3.5 text-zinc-500">
+                    <ArrowDown className="h-4 w-4" aria-hidden="true" />
+                  </div>
+
+                  {/* Step 2: System attempts to locate payment */}
+                  <div className="space-y-3.5">
+                    <div className="flex items-center gap-3">
+                      <div
+                        className={`relative flex h-9 w-9 shrink-0 items-center justify-center rounded-full border ${
+                          isActivelyLocating
+                            ? 'border-gold-400 bg-gold-500/15 text-gold-300'
+                            : isManualConferenceActive
+                              ? 'border-orange-400/70 bg-orange-500/15 text-orange-400'
+                              : 'border-white/20 bg-white/5 text-white'
+                        }`}
+                      >
+                        {isActivelyLocating && (
+                          <span
+                            aria-hidden="true"
+                            className="absolute inset-0 animate-ping rounded-full bg-gold-400/25"
+                          />
+                        )}
+                        <Search
+                          className={`relative h-4 w-4 ${isActivelyLocating ? 'animate-pulse' : ''}`}
+                          aria-hidden="true"
+                        />
+                      </div>
+                      <div>
+                        <p className="font-display text-base font-bold text-white sm:text-lg">
+                          {isActivelyLocating
+                            ? 'Estamos localizando seu pagamento Pix.'
+                            : 'Sistema tenta localizar o pagamento'}
+                        </p>
+                        {isManualConferenceActive && !bankIntegrationConfigured && (
+                          <p className="text-xs font-medium text-orange-300">
+                            Sem integração automática ativa no {bankName} — encaminhado diretamente para conferência manual pela organização.
+                          </p>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      {/* Located outcome */}
+                      <div
+                        className={`rounded-2xl border p-4 transition-colors ${
+                          bankIntegrationConfigured && isActivelyLocating
+                            ? 'border-emerald-400/60 bg-emerald-500/10'
+                            : 'border-white/10 bg-[#1b1b1b]'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2">
+                          <CheckCircle2
+                            className="h-5 w-5 shrink-0 text-emerald-400"
+                            aria-hidden="true"
+                          />
+                          <p className="font-display text-sm font-bold text-white">
+                            Localizado
+                          </p>
+                        </div>
+                        <p className="mt-1.5 text-xs leading-relaxed text-zinc-400">
+                          Confirmação automática, se houver integração bancária.
+                        </p>
+                      </div>
+
+                      {/* Not located outcome */}
+                      <div
+                        className={`rounded-2xl border p-4 transition-colors ${
+                          isManualConferenceActive
+                            ? 'border-orange-500/80 bg-orange-500/12'
+                            : 'border-white/10 bg-[#1b1b1b]'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2">
+                          <ClipboardCheck
+                            className="h-5 w-5 shrink-0 text-orange-400"
+                            aria-hidden="true"
+                          />
+                          <p className="font-display text-sm font-bold text-white">
+                            Não localizado
+                          </p>
+                        </div>
+                        <p className="mt-1.5 text-xs leading-relaxed text-zinc-300">
+                          Conferência e confirmação manual pela administração.
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex justify-center text-zinc-500">
+                    <ArrowDown className="h-4 w-4" aria-hidden="true" />
+                  </div>
+
+                  {/* Step 3: Confirmation preview */}
+                  <div className="rounded-2xl border border-white/10 bg-[#1b1b1b] px-4 py-5 text-center space-y-1.5">
+                    <CheckCircle2
+                      className="mx-auto h-7 w-7 text-emerald-400"
+                      aria-hidden="true"
+                    />
+                    <p className="font-display text-base font-bold text-emerald-400">
+                      Pagamento confirmado!
+                    </p>
+                    <p className="text-sm font-bold text-white">
+                      Inscrição concluída com sucesso.
+                    </p>
+                    <p className="text-xs text-zinc-400">
+                      Nos vemos em campo! ⚽
+                    </p>
+                  </div>
+                </div>
+              </section>
+
+              {/* Main Grid: Pix QR Code + Debit Card + Manual Confirmation */}
+              <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+                <section className="royal-panel rounded-2xl p-6 sm:p-7 lg:col-span-7 space-y-6">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2.5">
                   <QrCode className="h-5 w-5 text-gold-700" aria-hidden="true" />
                   <h3 className="font-display text-lg font-bold text-obsidian-950">
@@ -1094,60 +1589,7 @@ export function PaymentPage({
                 </h3>
               </div>
 
-              {paymentStatus === 'paid' && session ? (
-                <div
-                  role="status"
-                  aria-live="polite"
-                  className="rounded-xl border-2 border-emerald-500 bg-emerald-50 p-5 space-y-3"
-                >
-                  <div className="flex items-start gap-2.5">
-                    <CheckCircle2
-                      className="mt-0.5 h-6 w-6 shrink-0 text-emerald-600"
-                      aria-hidden="true"
-                    />
-                    <div className="space-y-2 text-emerald-950">
-                      <p className="font-display text-base font-bold leading-snug text-emerald-900">
-                        Pagamento realizado com sucesso!
-                      </p>
-                      <p className="text-xs leading-relaxed text-emerald-900">
-                        Seu pagamento de R$ 40,00 foi confirmado e sua inscrição
-                        na Royal Cup POA está oficialmente concluída.
-                      </p>
-                      <p className="text-xs font-bold text-emerald-800">
-                        Nos vemos em campo!
-                      </p>
-                    </div>
-                  </div>
-                  <div className="border-t border-emerald-200 pt-3 text-[11px] leading-relaxed text-emerald-900 space-y-1">
-                    <p>
-                      <strong className="text-emerald-950">Atleta:</strong>{' '}
-                      {session.athleteName} · {session.teamName}
-                    </p>
-                    <p>
-                      <strong className="text-emerald-950">Status:</strong>{' '}
-                      {PAYMENT_STATUS_LABEL.paid}
-                    </p>
-                    {session.paymentConfirmedAt && (
-                      <p>
-                        <strong className="text-emerald-950">
-                          Confirmado em:
-                        </strong>{' '}
-                        {formatDateTimeBR(session.paymentConfirmedAt)}
-                      </p>
-                    )}
-                    {session.paymentTransactionId && (
-                      <p>
-                        <strong className="text-emerald-950">
-                          ID da transação:
-                        </strong>{' '}
-                        <span className="font-mono">
-                          {session.paymentTransactionId}
-                        </span>
-                      </p>
-                    )}
-                  </div>
-                </div>
-              ) : session?.paymentToken && !notifySuccess ? (
+              {session?.paymentToken && !notifySuccess ? (
                 <form onSubmit={handleNotifyPayment} className="space-y-4">
                   <p className="text-xs leading-relaxed text-obsidian-800">
                     Após realizar o Pix de{' '}
@@ -1248,6 +1690,50 @@ export function PaymentPage({
                     />
                   </div>
 
+                  <div>
+                    <label
+                      htmlFor="notify-receipt-file"
+                      className="block text-[11px] font-bold tracking-[0.05em] text-gold-800"
+                    >
+                      Anexar comprovante Pix (opcional · privado)
+                    </label>
+                    <label
+                      htmlFor="notify-receipt-file"
+                      className="mt-1.5 flex cursor-pointer items-center justify-between gap-2 rounded-md border border-dashed border-gold-400 bg-ivory-100/70 px-3.5 py-2.5 text-xs text-obsidian-900 transition-colors hover:border-gold-600 hover:bg-white"
+                    >
+                      <span className="flex items-center gap-2 truncate">
+                        <Upload
+                          className="h-3.5 w-3.5 shrink-0 text-gold-700"
+                          aria-hidden="true"
+                        />
+                        <span className="truncate">
+                          {notifyReceiptFile
+                            ? notifyReceiptFile.name
+                            : 'Selecionar JPG, PNG, WEBP ou PDF (máx. 4 MB)'}
+                        </span>
+                      </span>
+                      {notifyReceiptFile && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.preventDefault();
+                            setNotifyReceiptFile(null);
+                          }}
+                          className="shrink-0 cursor-pointer text-[11px] font-bold text-gold-800 hover:underline"
+                        >
+                          Remover
+                        </button>
+                      )}
+                    </label>
+                    <input
+                      id="notify-receipt-file"
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp,application/pdf"
+                      className="sr-only"
+                      onChange={(e) => handleReceiptFilePick(e, 'notify')}
+                    />
+                  </div>
+
                   <button
                     type="submit"
                     disabled={notifying}
@@ -1261,26 +1747,74 @@ export function PaymentPage({
               ) : notifySuccess || paymentStatus === 'under_review' ? (
                 <div
                   role="status"
-                  className="rounded-xl border border-gold-500 bg-ivory-200/75 p-5 space-y-2"
+                  className="rounded-xl border-2 border-orange-500/85 bg-orange-50 p-5 space-y-3"
                 >
-                  <p className="text-sm font-bold text-obsidian-950">
-                    Aguardando conferência bancária
-                  </p>
-                  <p className="text-xs leading-relaxed text-obsidian-800">
-                    Seu aviso foi registrado. Assim que o pagamento de{' '}
-                    <strong className="font-mono text-obsidian-950">
-                      {formatBRL(amountCents)}
-                    </strong>{' '}
-                    for confirmado na conta PJ do {bankName} pela organização
-                    (ou via integração bancária autorizada), esta tela será
-                    atualizada automaticamente para{' '}
-                    <strong className="text-obsidian-950">
-                      "Pagamento confirmado"
-                    </strong>
-                    .
-                  </p>
-                  <p className="pt-1 text-[11px] font-medium text-gold-700">
-                    Verificando atualização automaticamente em tempo real...
+                  <div className="flex items-start gap-2.5">
+                    {isActivelyLocating ? (
+                      <div className="relative mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-orange-100 text-orange-600">
+                        <span
+                          aria-hidden="true"
+                          className="absolute inset-0 animate-ping rounded-full bg-orange-400/30"
+                        />
+                        <Search
+                          className="relative h-3.5 w-3.5 animate-pulse"
+                          aria-hidden="true"
+                        />
+                      </div>
+                    ) : (
+                      <ClipboardCheck
+                        className="mt-0.5 h-6 w-6 shrink-0 text-orange-500"
+                        aria-hidden="true"
+                      />
+                    )}
+                    <div className="space-y-1.5">
+                      <p className="font-display text-sm font-bold text-orange-950">
+                        {isActivelyLocating
+                          ? 'Estamos localizando seu pagamento Pix.'
+                          : 'Aguardando conferência manual pela administração'}
+                      </p>
+                      <p className="text-xs leading-relaxed text-orange-900">
+                        {bankIntegrationConfigured ? (
+                          <>
+                            Seu pagamento de{' '}
+                            <strong className="font-mono text-orange-950">
+                              {formatBRL(amountCents)}
+                            </strong>{' '}
+                            está sendo verificado. Caso não seja localizado
+                            automaticamente, a organização fará a conferência
+                            manual no extrato do {bankName}.
+                          </>
+                        ) : (
+                          <>
+                            Seu aviso foi registrado e encaminhado diretamente
+                            para conferência manual pela organização no extrato
+                            da conta PJ do {bankName}.{' '}
+                            <strong>Não é necessário pagar novamente.</strong>{' '}
+                            Assim que for confirmado, esta tela será atualizada
+                            automaticamente para{' '}
+                            <strong className="text-emerald-800">
+                              "Pagamento confirmado"
+                            </strong>
+                            .
+                          </>
+                        )}
+                      </p>
+                    </div>
+                  </div>
+                  {session?.hasReceipt && (
+                    <p className="flex items-center gap-1.5 border-t border-orange-200 pt-2.5 text-[11px] font-semibold text-emerald-800">
+                      <Paperclip className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      <span>
+                        Comprovante recebido de forma privada
+                        {session.paymentReceiptOriginalName
+                          ? `: ${session.paymentReceiptOriginalName}`
+                          : '.'}
+                      </span>
+                    </p>
+                  )}
+                  <p className="text-[11px] font-medium text-orange-700">
+                    Atualização automática ativa enquanto você permanece nesta
+                    página.
                   </p>
                 </div>
               ) : (
@@ -1315,6 +1849,201 @@ export function PaymentPage({
                 </div>
               )}
 
+              {session && paymentStatus !== 'paid' && (
+                <div className="border-t border-gold-300/60 pt-4 space-y-3">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRecoveryOpen((curr) => !curr);
+                      setRecoveryError('');
+                    }}
+                    className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-md border border-gold-400/80 bg-ivory-100/80 px-3.5 py-2.5 text-left text-xs font-bold text-obsidian-900 transition-colors hover:border-gold-600 hover:bg-white"
+                  >
+                    <span className="flex items-center gap-2">
+                      <AlertCircle
+                        className="h-4 w-4 shrink-0 text-gold-700"
+                        aria-hidden="true"
+                      />
+                      <span>
+                        Já paguei, mas meu pagamento não foi localizado
+                      </span>
+                    </span>
+                    <span className="shrink-0 text-[11px] font-semibold text-gold-700">
+                      {recoveryOpen ? 'Fechar' : 'Recuperar'}
+                    </span>
+                  </button>
+
+                  {recoveryOpen && (
+                    <form
+                      onSubmit={handleSubmitRecovery}
+                      className="space-y-3 rounded-xl border border-gold-400/75 bg-white p-4"
+                    >
+                      <p className="text-[11px] leading-relaxed text-obsidian-800">
+                        <strong>Não pague novamente.</strong> Se você já efetuou
+                        o Pix de{' '}
+                        <strong className="font-mono">
+                          {formatBRL(amountCents)}
+                        </strong>
+                        , anexe seu comprovante de forma privada e/ou informe o{' '}
+                        <strong>EndToEnd ID</strong> para a organização localizar
+                        e confirmar no extrato bancário.
+                      </p>
+
+                      {recoveryError && (
+                        <p
+                          role="alert"
+                          className="rounded-md border border-amber-500 bg-amber-50 px-3 py-2 text-[11px] font-medium text-amber-950"
+                        >
+                          {recoveryError}
+                        </p>
+                      )}
+
+                      {recoverySuccessMsg && (
+                        <p
+                          role="status"
+                          className="rounded-md border border-emerald-500 bg-emerald-50 px-3 py-2 text-[11px] font-medium text-emerald-950"
+                        >
+                          {recoverySuccessMsg}
+                        </p>
+                      )}
+
+                      <div>
+                        <label
+                          htmlFor="recovery-e2e"
+                          className="block text-[11px] font-bold text-gold-800"
+                        >
+                          EndToEnd ID / ID da transação (opcional)
+                        </label>
+                        <input
+                          id="recovery-e2e"
+                          type="text"
+                          maxLength={64}
+                          placeholder="Ex.: E182361202026..."
+                          value={recoveryEndToEndId}
+                          onChange={(e) => setRecoveryEndToEndId(e.target.value)}
+                          className={inputClass}
+                        />
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                        <div>
+                          <label
+                            htmlFor="recovery-payer"
+                            className="block text-[11px] font-bold text-gold-800"
+                          >
+                            Titular pagador (opcional)
+                          </label>
+                          <input
+                            id="recovery-payer"
+                            type="text"
+                            maxLength={80}
+                            placeholder="Nome de quem pagou"
+                            value={recoveryPayerName}
+                            onChange={(e) => setRecoveryPayerName(e.target.value)}
+                            className={inputClass}
+                          />
+                        </div>
+                        <div>
+                          <label
+                            htmlFor="recovery-bank"
+                            className="block text-[11px] font-bold text-gold-800"
+                          >
+                            Banco usado (opcional)
+                          </label>
+                          <input
+                            id="recovery-bank"
+                            type="text"
+                            maxLength={60}
+                            placeholder="Ex.: Nubank, Itaú..."
+                            value={recoveryPayerBank}
+                            onChange={(e) => setRecoveryPayerBank(e.target.value)}
+                            className={inputClass}
+                          />
+                        </div>
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="recovery-receipt-file"
+                          className="block text-[11px] font-bold text-gold-800"
+                        >
+                          Comprovante Pix privado (JPG, PNG, WEBP ou PDF · máx. 4 MB)
+                        </label>
+                        <label
+                          htmlFor="recovery-receipt-file"
+                          className="mt-1.5 flex cursor-pointer items-center justify-between gap-2 rounded-md border border-dashed border-gold-400 bg-ivory-100/70 px-3 py-2 text-xs text-obsidian-900 hover:border-gold-600 hover:bg-white"
+                        >
+                          <span className="flex items-center gap-2 truncate">
+                            <Paperclip
+                              className="h-3.5 w-3.5 shrink-0 text-gold-700"
+                              aria-hidden="true"
+                            />
+                            <span className="truncate">
+                              {recoveryReceiptFile
+                                ? recoveryReceiptFile.name
+                                : 'Anexar comprovante de forma segura'}
+                            </span>
+                          </span>
+                          {recoveryReceiptFile && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.preventDefault();
+                                setRecoveryReceiptFile(null);
+                              }}
+                              className="shrink-0 cursor-pointer text-[11px] font-bold text-gold-800 hover:underline"
+                            >
+                              Remover
+                            </button>
+                          )}
+                        </label>
+                        <input
+                          id="recovery-receipt-file"
+                          type="file"
+                          accept="image/jpeg,image/png,image/webp,application/pdf"
+                          className="sr-only"
+                          onChange={(e) => handleReceiptFilePick(e, 'recovery')}
+                        />
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="recovery-note"
+                          className="block text-[11px] font-bold text-gold-800"
+                        >
+                          Data/hora aproximada ou observação (opcional)
+                        </label>
+                        <textarea
+                          id="recovery-note"
+                          rows={2}
+                          maxLength={300}
+                          placeholder="Ex.: Fiz o Pix ontem às 19h30 pela conta de outra pessoa."
+                          value={recoveryNote}
+                          onChange={(e) => setRecoveryNote(e.target.value)}
+                          className={inputClass}
+                        />
+                      </div>
+
+                      <button
+                        type="submit"
+                        disabled={recoverySubmitting}
+                        className="gold-outline-btn flex w-full cursor-pointer items-center justify-center rounded-md px-4 py-2.5 text-xs font-bold disabled:opacity-60"
+                      >
+                        {recoverySubmitting
+                          ? 'Enviando solicitação...'
+                          : 'Enviar para localização e conferência'}
+                      </button>
+
+                      <p className="text-[10px] leading-snug text-gold-700">
+                        O envio fica restrito apenas aos organizadores da Royal
+                        Cup POA (nunca é publicado no site nem no GitHub) e não
+                        confirma a inscrição sem conferência bancária real.
+                      </p>
+                    </form>
+                  )}
+                </div>
+              )}
+
               <div className="border-t border-gold-300/60 pt-4 text-[11px] leading-relaxed text-gold-800">
                 <p className="flex items-start gap-2">
                   <Lock
@@ -1330,7 +2059,9 @@ export function PaymentPage({
                 </p>
               </div>
             </aside>
-          </div>
+              </div>
+            </>
+          )}
         </div>
       </main>
     </div>

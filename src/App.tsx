@@ -229,6 +229,11 @@ export default function App() {
         paymentNotifiedAt?: string | null;
         paymentRejectedAt?: string | null;
         paymentRejectionReason?: string | null;
+        hasReceipt?: boolean;
+        paymentReceiptOriginalName?: string | null;
+        paymentRecoveryRequested?: boolean;
+        paymentRecoveryRequestedAt?: string | null;
+        bankIntegrationConfigured?: boolean;
       },
     ) => {
       setPaymentSession((prev) =>
@@ -256,6 +261,26 @@ export default function App() {
                 meta?.paymentRejectionReason !== undefined
                   ? meta.paymentRejectionReason || undefined
                   : prev.paymentRejectionReason,
+              hasReceipt:
+                meta?.hasReceipt !== undefined
+                  ? meta.hasReceipt
+                  : prev.hasReceipt,
+              paymentReceiptOriginalName:
+                meta?.paymentReceiptOriginalName !== undefined
+                  ? meta.paymentReceiptOriginalName || undefined
+                  : prev.paymentReceiptOriginalName,
+              paymentRecoveryRequested:
+                meta?.paymentRecoveryRequested !== undefined
+                  ? meta.paymentRecoveryRequested
+                  : prev.paymentRecoveryRequested,
+              paymentRecoveryRequestedAt:
+                meta?.paymentRecoveryRequestedAt !== undefined
+                  ? meta.paymentRecoveryRequestedAt || undefined
+                  : prev.paymentRecoveryRequestedAt,
+              bankIntegrationConfigured:
+                meta?.bankIntegrationConfigured !== undefined
+                  ? meta.bankIntegrationConfigured
+                  : prev.bankIntegrationConfigured,
             }
           : prev,
       );
@@ -290,6 +315,22 @@ export default function App() {
                   meta?.paymentRejectionReason !== undefined
                     ? meta.paymentRejectionReason || undefined
                     : r.paymentRejectionReason,
+                hasReceipt:
+                  meta?.hasReceipt !== undefined
+                    ? meta.hasReceipt
+                    : r.hasReceipt,
+                paymentReceiptOriginalName:
+                  meta?.paymentReceiptOriginalName !== undefined
+                    ? meta.paymentReceiptOriginalName || undefined
+                    : r.paymentReceiptOriginalName,
+                paymentRecoveryRequested:
+                  meta?.paymentRecoveryRequested !== undefined
+                    ? meta.paymentRecoveryRequested
+                    : r.paymentRecoveryRequested,
+                paymentRecoveryRequestedAt:
+                  meta?.paymentRecoveryRequestedAt !== undefined
+                    ? meta.paymentRecoveryRequestedAt || undefined
+                    : r.paymentRecoveryRequestedAt,
               }
             : r,
         ),

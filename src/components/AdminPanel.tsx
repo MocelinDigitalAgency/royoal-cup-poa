@@ -12,9 +12,11 @@ import {
   Download,
   FileText,
   History,
+  Link2,
   Lock,
   LogOut,
   Megaphone,
+  Paperclip,
   Pin,
   Plus,
   RotateCcw,
@@ -91,6 +93,7 @@ type AdminTab =
 
 type PaymentQueueSubTab =
   | 'under_review'
+  | 'recovery'
   | 'awaiting_payment'
   | 'paid'
   | 'history';
@@ -100,6 +103,8 @@ const PAYMENT_HISTORY_LABEL: Record<PaymentHistoryAction, string> = {
   confirmed: 'Pagamento confirmado',
   rejected: 'Pagamento rejeitado',
   webhook_confirmed: 'Confirmado via Banco/PSP',
+  recovery_requested: 'Não localizado / Recuperação',
+  manual_linked: 'Vinculado manualmente',
 };
 
 function formatDateTimeBR(iso?: string | null): string {
@@ -203,6 +208,24 @@ export function AdminPanel({
   const [rejectingId, setRejectingId] = useState<string | null>(null);
   const [rejectReasonDraft, setRejectReasonDraft] = useState('');
   const [busyPaymentId, setBusyPaymentId] = useState<string | null>(null);
+  const [manualLinkOpen, setManualLinkOpen] = useState(false);
+  const [manualLinkForm, setManualLinkForm] = useState({
+    registrationId: '',
+    transactionId: '',
+    payerName: '',
+    payerBank: '',
+    paidAt: '',
+    note: '',
+    confirmNow: false,
+  });
+  const [linkingManual, setLinkingManual] = useState(false);
+  const [receiptPreview, setReceiptPreview] = useState<{
+    athleteName: string;
+    fileName: string;
+    mime: string;
+    blobUrl: string;
+  } | null>(null);
+  const [loadingReceiptId, setLoadingReceiptId] = useState<string | null>(null);
   const [awardDrafts, setAwardDrafts] = useState<
     Record<string, { title: string; prizeDescription: string; recipientLabel: string }>
   >({});
@@ -654,6 +677,11 @@ export function AdminPanel({
     const active = db.registrations.filter((r) => r.status !== 'declined');
     const paid = active.filter((r) => r.paymentStatus === 'paid');
     const underReview = active.filter((r) => r.paymentStatus === 'under_review');
+    const recovery = active.filter(
+      (r) =>
+        r.paymentStatus !== 'paid' &&
+        (Boolean(r.paymentRecoveryRequested) || Boolean(r.hasReceipt)),
+    );
     const awaiting = active.filter(
       (r) => !r.paymentStatus || r.paymentStatus === 'awaiting_payment',
     );
@@ -661,10 +689,16 @@ export function AdminPanel({
       (sum, item) => sum + (item.paymentAmountCents ?? 4000),
       0,
     );
+    const approvedCount = active.filter((r) => r.status === 'approved').length;
+    const receiptsCount = active.filter((r) => Boolean(r.hasReceipt)).length;
     return {
       paidCount: paid.length,
       underReviewCount: underReview.length,
+      recoveryCount: recovery.length,
       awaitingCount: awaiting.length,
+      pendingPaymentsCount: awaiting.length + underReview.length,
+      approvedCount,
+      receiptsCount,
       totalConfirmedCents,
     };
   }, [db.registrations]);
@@ -676,8 +710,11 @@ export function AdminPanel({
       return (
         normalizeText(item.fullName).includes(q) ||
         normalizeText(item.teamName).includes(q) ||
+        normalizeText(item.id).includes(q) ||
+        normalizeText(item.paymentRef || '').includes(q) ||
         normalizeText(item.paymentTransactionId || '').includes(q) ||
         normalizeText(item.paymentPayerName || '').includes(q) ||
+        normalizeText(item.paymentPayerBank || '').includes(q) ||
         normalizeText(item.paymentReceiptRef || '').includes(q)
       );
     };
@@ -690,6 +727,26 @@ export function AdminPanel({
         (a, b) =>
           new Date(b.paymentNotifiedAt || b.createdAt).getTime() -
           new Date(a.paymentNotifiedAt || a.createdAt).getTime(),
+      );
+    const recovery = active
+      .filter(
+        (r) =>
+          r.paymentStatus !== 'paid' &&
+          (Boolean(r.paymentRecoveryRequested) || Boolean(r.hasReceipt)),
+      )
+      .filter(matchesSearch)
+      .sort(
+        (a, b) =>
+          new Date(
+            b.paymentRecoveryRequestedAt ||
+              b.paymentReceiptUploadedAt ||
+              b.createdAt,
+          ).getTime() -
+          new Date(
+            a.paymentRecoveryRequestedAt ||
+              a.paymentReceiptUploadedAt ||
+              a.createdAt,
+          ).getTime(),
       );
     const awaiting = active
       .filter((r) => !r.paymentStatus || r.paymentStatus === 'awaiting_payment')
@@ -713,6 +770,7 @@ export function AdminPanel({
           return reg.paymentHistory.map((h) => ({
             ...h,
             registrationId: reg.id,
+            paymentRef: reg.paymentRef || '',
             athleteName: reg.fullName,
             teamName: reg.teamName,
           }));
@@ -726,6 +784,7 @@ export function AdminPanel({
           transactionId?: string;
           note?: string;
           registrationId: string;
+          paymentRef: string;
           athleteName: string;
           teamName: string;
         }[] = [];
@@ -739,6 +798,7 @@ export function AdminPanel({
             transactionId: reg.paymentTransactionId,
             note: 'Pagamento confirmado.',
             registrationId: reg.id,
+            paymentRef: reg.paymentRef || '',
             athleteName: reg.fullName,
             teamName: reg.teamName,
           });
@@ -757,6 +817,7 @@ export function AdminPanel({
               .filter(Boolean)
               .join(' · '),
             registrationId: reg.id,
+            paymentRef: reg.paymentRef || '',
             athleteName: reg.fullName,
             teamName: reg.teamName,
           });
@@ -768,6 +829,8 @@ export function AdminPanel({
         return (
           normalizeText(entry.athleteName).includes(q) ||
           normalizeText(entry.teamName).includes(q) ||
+          normalizeText(entry.registrationId).includes(q) ||
+          normalizeText(entry.paymentRef).includes(q) ||
           normalizeText(entry.transactionId || '').includes(q) ||
           normalizeText(entry.actor).includes(q) ||
           normalizeText(entry.note || '').includes(q)
@@ -775,7 +838,7 @@ export function AdminPanel({
       })
       .sort((a, b) => new Date(b.at).getTime() - new Date(a.at).getTime());
 
-    return { underReview, awaiting, paid, history };
+    return { underReview, recovery, awaiting, paid, history };
   }, [db.registrations, paymentSearch]);
 
   const stats = useMemo(
@@ -872,6 +935,16 @@ export function AdminPanel({
               existing.paymentReceiptRef !== srv.paymentReceiptRef ||
               existing.paymentPayerBank !== srv.paymentPayerBank ||
               existing.paymentRef !== srv.paymentRef ||
+              Boolean(existing.hasReceipt) !== Boolean(srv.hasReceipt) ||
+              existing.paymentReceiptOriginalName !==
+                srv.paymentReceiptOriginalName ||
+              Boolean(existing.paymentRecoveryRequested) !==
+                Boolean(srv.paymentRecoveryRequested) ||
+              existing.paymentRecoveryRequestedAt !==
+                srv.paymentRecoveryRequestedAt ||
+              existing.paymentRecoveryNote !== srv.paymentRecoveryNote ||
+              Boolean(existing.paymentLinkedManually) !==
+                Boolean(srv.paymentLinkedManually) ||
               (existing.paymentHistory?.length ?? 0) !==
                 (srv.paymentHistory?.length ?? 0)
             ) {
@@ -892,6 +965,14 @@ export function AdminPanel({
                 paymentRejectedAt: srv.paymentRejectedAt,
                 paymentRejectedBy: srv.paymentRejectedBy,
                 paymentRejectionReason: srv.paymentRejectionReason,
+                hasReceipt: srv.hasReceipt,
+                paymentReceiptOriginalName: srv.paymentReceiptOriginalName,
+                paymentReceiptMime: srv.paymentReceiptMime,
+                paymentReceiptUploadedAt: srv.paymentReceiptUploadedAt,
+                paymentRecoveryRequested: srv.paymentRecoveryRequested,
+                paymentRecoveryRequestedAt: srv.paymentRecoveryRequestedAt,
+                paymentRecoveryNote: srv.paymentRecoveryNote,
+                paymentLinkedManually: srv.paymentLinkedManually,
                 paymentHistory: srv.paymentHistory,
               });
               changed = true;
@@ -1074,11 +1155,132 @@ export function AdminPanel({
               paymentRejectedAt: updated.paymentRejectedAt,
               paymentRejectedBy: updated.paymentRejectedBy,
               paymentRejectionReason: updated.paymentRejectionReason,
+              hasReceipt: updated.hasReceipt,
+              paymentReceiptOriginalName: updated.paymentReceiptOriginalName,
+              paymentReceiptMime: updated.paymentReceiptMime,
+              paymentReceiptUploadedAt: updated.paymentReceiptUploadedAt,
+              paymentRecoveryRequested: updated.paymentRecoveryRequested,
+              paymentRecoveryRequestedAt: updated.paymentRecoveryRequestedAt,
+              paymentRecoveryNote: updated.paymentRecoveryNote,
+              paymentLinkedManually: updated.paymentLinkedManually,
               paymentHistory: updated.paymentHistory,
             }
           : r,
       ),
     }));
+  }
+
+  function closeReceiptPreview() {
+    setReceiptPreview((curr) => {
+      if (curr?.blobUrl) {
+        URL.revokeObjectURL(curr.blobUrl);
+      }
+      return null;
+    });
+  }
+
+  async function handleViewPrivateReceipt(item: AthleteRegistration) {
+    if (!sessionToken) {
+      showToast('Sessão administrativa expirada.');
+      return;
+    }
+    setLoadingReceiptId(item.id);
+    try {
+      const res = await fetch(
+        `/api/admin/registrations/${encodeURIComponent(item.id)}/receipt`,
+        {
+          headers: { Authorization: `Bearer ${sessionToken}` },
+          cache: 'no-store',
+        },
+      );
+      if (!res.ok) {
+        const errData = (await res.json().catch(() => ({}))) as {
+          error?: string;
+        };
+        showToast(
+          errData.error || 'Não foi possível carregar o comprovante privado.',
+        );
+        return;
+      }
+      const blob = await res.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      setReceiptPreview((prev) => {
+        if (prev?.blobUrl) URL.revokeObjectURL(prev.blobUrl);
+        return {
+          athleteName: item.fullName,
+          fileName: item.paymentReceiptOriginalName || 'comprovante',
+          mime: blob.type || item.paymentReceiptMime || 'application/octet-stream',
+          blobUrl,
+        };
+      });
+    } catch {
+      showToast('Erro de conexão ao buscar comprovante privado.');
+    } finally {
+      setLoadingReceiptId(null);
+    }
+  }
+
+  async function handleManualLinkPayment(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!sessionToken) return;
+    if (!manualLinkForm.registrationId) {
+      showToast('Selecione a inscrição para vincular o pagamento.');
+      return;
+    }
+    if (manualLinkForm.transactionId.trim().length < 6) {
+      showToast('Informe o EndToEnd ID ou identificador da transação bancária.');
+      return;
+    }
+    setLinkingManual(true);
+    try {
+      const res = await fetch('/api/admin/payments/manual-link', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionToken}`,
+        },
+        body: JSON.stringify({
+          registrationId: manualLinkForm.registrationId,
+          transactionId: manualLinkForm.transactionId.trim(),
+          payerName: manualLinkForm.payerName.trim(),
+          payerBank: manualLinkForm.payerBank.trim(),
+          paidAt: manualLinkForm.paidAt.trim() || undefined,
+          note: manualLinkForm.note.trim(),
+          confirmNow: manualLinkForm.confirmNow,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        registration?: AthleteRegistration;
+      };
+      if (!res.ok || !data.ok || !data.registration) {
+        showToast(
+          data.error || 'Não foi possível vincular o pagamento manualmente.',
+        );
+        return;
+      }
+      applyServerRegistrationPatch(data.registration);
+      setManualLinkForm({
+        registrationId: '',
+        transactionId: '',
+        payerName: '',
+        payerBank: '',
+        paidAt: '',
+        note: '',
+        confirmNow: false,
+      });
+      setManualLinkOpen(false);
+      showToast(
+        manualLinkForm.confirmNow
+          ? `Pagamento vinculado e confirmado para ${data.registration.fullName}!`
+          : `Pagamento vinculado para conferência de ${data.registration.fullName}.`,
+      );
+    } catch {
+      showToast('Erro de conexão ao vincular pagamento manualmente.');
+    } finally {
+      setLinkingManual(false);
+    }
   }
 
   async function handleConfirmPayment(item: AthleteRegistration) {
@@ -2152,37 +2354,68 @@ export function AdminPanel({
 
           {activeTab === 'payments' && (
             <div className="space-y-6">
-              <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
                 {[
                   {
-                    label: 'Pagamentos informados',
-                    value: paymentSummary.underReviewCount,
+                    label: 'Pagamentos recebidos',
+                    value: paymentSummary.paidCount,
+                    accent: 'text-emerald-700',
+                    border: 'border-emerald-300/90',
                   },
                   {
                     label: 'Pagamentos pendentes',
-                    value: paymentSummary.awaitingCount,
+                    value: paymentSummary.pendingPaymentsCount,
+                    accent: 'text-orange-600',
+                    border: 'border-orange-300/90',
                   },
                   {
-                    label: 'Pagamentos confirmados',
-                    value: paymentSummary.paidCount,
-                  },
-                  {
-                    label: 'Total confirmado',
+                    label: 'Valor total arrecadado',
                     value: formatBRL(paymentSummary.totalConfirmedCents),
+                    accent: 'text-emerald-700',
+                    border: 'border-emerald-300/90',
+                  },
+                  {
+                    label: 'Inscrições confirmadas',
+                    value: paymentSummary.approvedCount,
+                    accent: 'text-emerald-700',
+                    border: 'border-gold-300/80',
+                  },
+                  {
+                    label: 'Aguardando pagamento',
+                    value: paymentSummary.awaitingCount,
+                    accent: 'text-obsidian-950',
+                    border: 'border-gold-300/80',
+                  },
+                  {
+                    label: 'Aguardando conferência',
+                    value: paymentSummary.underReviewCount,
+                    accent: 'text-orange-600',
+                    border: 'border-orange-300/90',
+                  },
+                  {
+                    label: 'Comprovantes enviados',
+                    value: paymentSummary.receiptsCount,
+                    accent: 'text-gold-800',
+                    border: 'border-gold-400/80',
                   },
                 ].map((kpi) => (
-                  <div key={kpi.label} className="royal-panel rounded-lg p-4">
+                  <div
+                    key={kpi.label}
+                    className={`royal-panel rounded-lg border p-4 ${kpi.border}`}
+                  >
                     <p className="text-[11px] font-semibold text-gold-700">
                       {kpi.label}
                     </p>
-                    <p className="mt-2 font-mono text-2xl font-bold tabular-nums text-obsidian-950">
+                    <p
+                      className={`mt-2 font-mono text-2xl font-bold tabular-nums ${kpi.accent}`}
+                    >
                       {kpi.value}
                     </p>
                   </div>
                 ))}
               </div>
 
-              <div className="royal-panel rounded-xl p-5 space-y-3">
+              <div className="royal-panel rounded-xl p-5 space-y-4">
                 <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                   <div className="flex flex-wrap gap-1.5">
                     {(
@@ -2191,6 +2424,11 @@ export function AdminPanel({
                           id: 'under_review',
                           label: `Informados (${paymentQueues.underReview.length})`,
                           icon: Clock,
+                        },
+                        {
+                          id: 'recovery',
+                          label: `Não localizados (${paymentQueues.recovery.length})`,
+                          icon: Paperclip,
                         },
                         {
                           id: 'awaiting_payment',
@@ -2233,26 +2471,216 @@ export function AdminPanel({
                     })}
                   </div>
 
-                  <div className="relative w-full sm:w-72">
-                    <Search
-                      className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gold-600"
-                      aria-hidden="true"
-                    />
-                    <input
-                      type="text"
-                      value={paymentSearch}
-                      onChange={(e) => setPaymentSearch(e.target.value)}
-                      placeholder="Buscar atleta, equipe ou ID..."
-                      className="w-full rounded-md border border-gold-300 bg-white py-2 pl-9 pr-3 text-xs text-obsidian-900 placeholder:text-gold-700/65 focus:border-gold-600 focus:outline-none"
-                    />
-                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setManualLinkOpen((curr) => !curr)}
+                    className="gold-outline-btn inline-flex shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-md px-3.5 py-2 text-xs font-bold"
+                  >
+                    <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>
+                      {manualLinkOpen
+                        ? 'Fechar vínculo manual'
+                        : 'Vincular pagamento manualmente'}
+                    </span>
+                  </button>
                 </div>
 
+                <div className="relative">
+                  <Search
+                    className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gold-600"
+                    aria-hidden="true"
+                  />
+                  <input
+                    type="text"
+                    value={paymentSearch}
+                    onChange={(e) => setPaymentSearch(e.target.value)}
+                    placeholder="Buscar por nome do atleta, equipe, ID da inscrição ou EndToEnd ID..."
+                    className="w-full rounded-md border border-gold-300 bg-white py-2.5 pl-9 pr-3 text-xs text-obsidian-900 placeholder:text-gold-700/65 focus:border-gold-600 focus:outline-none"
+                  />
+                </div>
+
+                {manualLinkOpen && (
+                  <form
+                    onSubmit={handleManualLinkPayment}
+                    className="space-y-3 rounded-xl border border-gold-400 bg-ivory-100/80 p-4"
+                  >
+                    <div className="space-y-1">
+                      <h3 className="font-display text-sm font-bold text-obsidian-950">
+                        Vincular pagamento recebido manualmente
+                      </h3>
+                      <p className="text-[11px] leading-relaxed text-obsidian-800">
+                        Localizou um Pix de R$ 40,00 no extrato do Nubank PJ?
+                        Vincule o <strong>EndToEnd ID</strong> diretamente à
+                        inscrição do atleta. O sistema bloqueia IDs já usados em
+                        outra inscrição.
+                      </p>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                      <div>
+                        <label className={labelClass}>
+                          Inscrição existente *
+                        </label>
+                        <select
+                          required
+                          value={manualLinkForm.registrationId}
+                          onChange={(e) =>
+                            setManualLinkForm((p) => ({
+                              ...p,
+                              registrationId: e.target.value,
+                            }))
+                          }
+                          className={inputClass}
+                        >
+                          <option value="">Selecione um atleta...</option>
+                          {db.registrations
+                            .filter((r) => r.status !== 'declined')
+                            .map((r) => (
+                              <option key={r.id} value={r.id}>
+                                {r.fullName} — {r.teamName} ({r.paymentRef || r.id}) [
+                                {PAYMENT_STATUS_LABEL[r.paymentStatus ?? 'awaiting_payment']}]
+                              </option>
+                            ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className={labelClass}>
+                          EndToEnd ID / Transação Pix *
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          maxLength={64}
+                          placeholder="Ex.: E182361202026..."
+                          value={manualLinkForm.transactionId}
+                          onChange={(e) =>
+                            setManualLinkForm((p) => ({
+                              ...p,
+                              transactionId: e.target.value,
+                            }))
+                          }
+                          className={`${inputClass} font-mono`}
+                        />
+                      </div>
+                      <div>
+                        <label className={labelClass}>
+                          Data/horário do Pix (opcional)
+                        </label>
+                        <input
+                          type="datetime-local"
+                          value={manualLinkForm.paidAt}
+                          onChange={(e) =>
+                            setManualLinkForm((p) => ({
+                              ...p,
+                              paidAt: e.target.value,
+                            }))
+                          }
+                          className={`${inputClass} font-mono`}
+                        />
+                      </div>
+                      <div>
+                        <label className={labelClass}>
+                          Nome do pagador no extrato (opcional)
+                        </label>
+                        <input
+                          type="text"
+                          maxLength={80}
+                          value={manualLinkForm.payerName}
+                          onChange={(e) =>
+                            setManualLinkForm((p) => ({
+                              ...p,
+                              payerName: e.target.value,
+                            }))
+                          }
+                          className={inputClass}
+                        />
+                      </div>
+                      <div>
+                        <label className={labelClass}>
+                          Banco pagador (opcional)
+                        </label>
+                        <input
+                          type="text"
+                          maxLength={60}
+                          placeholder="Ex.: Nubank, Itaú, Sicredi..."
+                          value={manualLinkForm.payerBank}
+                          onChange={(e) =>
+                            setManualLinkForm((p) => ({
+                              ...p,
+                              payerBank: e.target.value,
+                            }))
+                          }
+                          className={inputClass}
+                        />
+                      </div>
+                      <div>
+                        <label className={labelClass}>
+                          Observação (opcional)
+                        </label>
+                        <input
+                          type="text"
+                          maxLength={200}
+                          placeholder="Ex.: Recuperado pelo extrato do dia"
+                          value={manualLinkForm.note}
+                          onChange={(e) =>
+                            setManualLinkForm((p) => ({
+                              ...p,
+                              note: e.target.value,
+                            }))
+                          }
+                          className={inputClass}
+                        />
+                      </div>
+                    </div>
+
+                    <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-obsidian-900">
+                      <input
+                        type="checkbox"
+                        checked={manualLinkForm.confirmNow}
+                        onChange={(e) =>
+                          setManualLinkForm((p) => ({
+                            ...p,
+                            confirmNow: e.target.checked,
+                          }))
+                        }
+                        className="h-4 w-4 accent-emerald-600"
+                      />
+                      <span>
+                        Já conferi o recebimento real de R$ 40,00 no extrato
+                        Nubank PJ — confirmar pagamento agora
+                      </span>
+                    </label>
+
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="submit"
+                        disabled={linkingManual}
+                        className="gold-metallic-btn inline-flex cursor-pointer items-center gap-1.5 rounded-md px-4 py-2 text-xs font-bold disabled:opacity-60"
+                      >
+                        <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>
+                          {linkingManual
+                            ? 'Vinculando...'
+                            : manualLinkForm.confirmNow
+                              ? 'Vincular e confirmar pagamento'
+                              : 'Vincular para conferência'}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setManualLinkOpen(false)}
+                        className="cursor-pointer rounded-md border border-gold-300 bg-white px-4 py-2 text-xs font-semibold text-obsidian-800 hover:bg-ivory-200"
+                      >
+                        Cancelar
+                      </button>
+                    </div>
+                  </form>
+                )}
+
                 <p className="text-[11px] leading-relaxed text-gold-800">
-                  Confira o extrato real da conta PJ (Nubank) antes de clicar
-                  em <strong>Confirmar pagamento</strong>. O sistema impede IDs
-                  de transação duplicados entre atletas diferentes e registra
-                  tudo no histórico permanente.
+                  Confira sempre o extrato real da conta PJ (Nubank) antes de
+                  confirmar. Comprovantes anexados ficam restritos aos
+                  organizadores e nunca bastam sozinhos para aprovação.
                 </p>
               </div>
 
@@ -2264,15 +2692,16 @@ export function AdminPanel({
                     </div>
                   ) : (
                     <div className="overflow-x-auto">
-                      <table className="w-full min-w-[900px] text-left text-xs">
+                      <table className="w-full min-w-[960px] text-left text-xs">
                         <thead className="border-b border-gold-300/60 bg-ivory-100 text-gold-800">
                           <tr>
                             <th className="py-3 pl-5 pr-3">Data / horário</th>
                             <th className="px-3 py-3">Evento</th>
                             <th className="px-3 py-3">Atleta</th>
+                            <th className="px-3 py-3">Inscrição</th>
                             <th className="px-3 py-3">Equipe</th>
                             <th className="px-3 py-3 text-right">Valor</th>
-                            <th className="px-3 py-3">ID da transação</th>
+                            <th className="px-3 py-3">EndToEnd ID / TxID</th>
                             <th className="py-3 pl-3 pr-5">Responsável / Obs.</th>
                           </tr>
                         </thead>
@@ -2287,6 +2716,9 @@ export function AdminPanel({
                               </td>
                               <td className="px-3 py-3 font-semibold text-obsidian-900">
                                 {entry.athleteName}
+                              </td>
+                              <td className="px-3 py-3 font-mono text-[10px] text-gold-800 whitespace-nowrap">
+                                {entry.paymentRef || entry.registrationId}
                               </td>
                               <td className="px-3 py-3 text-obsidian-800">
                                 {entry.teamName}
@@ -2316,17 +2748,21 @@ export function AdminPanel({
                     const rows =
                       paymentSubTab === 'under_review'
                         ? paymentQueues.underReview
-                        : paymentSubTab === 'awaiting_payment'
-                          ? paymentQueues.awaiting
-                          : paymentQueues.paid;
+                        : paymentSubTab === 'recovery'
+                          ? paymentQueues.recovery
+                          : paymentSubTab === 'awaiting_payment'
+                            ? paymentQueues.awaiting
+                            : paymentQueues.paid;
                     if (rows.length === 0) {
                       return (
                         <div className="p-8 text-center text-sm text-gold-700">
                           {paymentSubTab === 'under_review'
                             ? 'Nenhum pagamento informado aguardando conferência.'
-                            : paymentSubTab === 'awaiting_payment'
-                              ? 'Nenhum pagamento pendente encontrado.'
-                              : 'Nenhum pagamento confirmado ainda.'}
+                            : paymentSubTab === 'recovery'
+                              ? 'Nenhuma solicitação de recuperação ou comprovante pendente.'
+                              : paymentSubTab === 'awaiting_payment'
+                                ? 'Nenhum pagamento pendente encontrado.'
+                                : 'Nenhum pagamento confirmado ainda.'}
                         </div>
                       );
                     }
@@ -2360,9 +2796,23 @@ export function AdminPanel({
                                   >
                                     {PAYMENT_STATUS_LABEL[pStatus]}
                                   </span>
+                                  {item.paymentRecoveryRequested &&
+                                    pStatus !== 'paid' && (
+                                      <span className="inline-flex items-center rounded bg-amber-100 px-2 py-0.5 text-[10px] font-bold uppercase tracking-[0.04em] text-amber-900">
+                                        Recuperação solicitada
+                                      </span>
+                                    )}
                                 </div>
 
                                 <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-obsidian-800">
+                                  <span>
+                                    <strong className="text-obsidian-950">
+                                      ID inscrição:
+                                    </strong>{' '}
+                                    <span className="font-mono text-[11px]">
+                                      {item.paymentRef || item.id}
+                                    </span>
+                                  </span>
                                   <span>
                                     <strong className="text-obsidian-950">
                                       Valor:
@@ -2396,7 +2846,7 @@ export function AdminPanel({
                                   {item.paymentTransactionId && (
                                     <span>
                                       <strong className="text-obsidian-950">
-                                        ID da transação:
+                                        EndToEnd ID:
                                       </strong>{' '}
                                       <span className="font-mono">
                                         {item.paymentTransactionId}
@@ -2426,6 +2876,37 @@ export function AdminPanel({
                                   </p>
                                 )}
 
+                                {item.paymentRecoveryNote &&
+                                  pStatus !== 'paid' && (
+                                    <p className="text-[11px] text-obsidian-800">
+                                      <strong className="text-obsidian-950">
+                                        Relato do atleta:
+                                      </strong>{' '}
+                                      {item.paymentRecoveryNote}
+                                    </p>
+                                  )}
+
+                                {item.hasReceipt && (
+                                  <button
+                                    type="button"
+                                    disabled={loadingReceiptId === item.id}
+                                    onClick={() =>
+                                      void handleViewPrivateReceipt(item)
+                                    }
+                                    className="inline-flex cursor-pointer items-center gap-1.5 rounded border border-gold-400 bg-white px-2.5 py-1 text-[11px] font-bold text-gold-800 hover:bg-ivory-200 disabled:opacity-60"
+                                  >
+                                    <Paperclip
+                                      className="h-3.5 w-3.5"
+                                      aria-hidden="true"
+                                    />
+                                    <span>
+                                      {loadingReceiptId === item.id
+                                        ? 'Abrindo comprovante...'
+                                        : `Ver comprovante privado${item.paymentReceiptOriginalName ? ` (${item.paymentReceiptOriginalName})` : ''}`}
+                                    </span>
+                                  </button>
+                                )}
+
                                 {item.paymentRejectedAt &&
                                   pStatus !== 'paid' && (
                                     <p className="text-[11px] font-medium text-amber-800">
@@ -2450,7 +2931,7 @@ export function AdminPanel({
                                         [item.id]: e.target.value,
                                       }))
                                     }
-                                    placeholder="ID único da transação / E2E (opcional)"
+                                    placeholder="EndToEnd ID / ID da transação (opcional)"
                                     className="w-full rounded-md border border-gold-300 bg-white px-3 py-1.5 font-mono text-[11px] text-obsidian-900 placeholder:text-gold-700/65 focus:border-gold-600 focus:outline-none"
                                   />
                                   <div className="flex flex-wrap gap-2">
@@ -2550,6 +3031,68 @@ export function AdminPanel({
                       </div>
                     );
                   })()}
+                </div>
+              )}
+
+              {receiptPreview && (
+                <div
+                  role="dialog"
+                  aria-modal="true"
+                  aria-label="Visualizar comprovante Pix privado"
+                  className="fixed inset-0 z-[60] flex items-center justify-center bg-obsidian-950/75 p-4"
+                >
+                  <div className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl bg-white shadow-2xl">
+                    <div className="flex items-center justify-between gap-3 border-b border-gold-300 px-5 py-3.5">
+                      <div className="min-w-0">
+                        <p className="truncate font-display text-sm font-bold text-obsidian-950">
+                          Comprovante privado — {receiptPreview.athleteName}
+                        </p>
+                        <p className="truncate text-[11px] text-gold-700">
+                          {receiptPreview.fileName}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={closeReceiptPreview}
+                        aria-label="Fechar comprovante"
+                        className="cursor-pointer rounded-md border border-gold-300 p-1.5 text-obsidian-900 hover:bg-ivory-200"
+                      >
+                        <X className="h-4 w-4" aria-hidden="true" />
+                      </button>
+                    </div>
+                    <div className="flex-1 overflow-auto bg-ivory-100 p-4 flex items-center justify-center">
+                      {receiptPreview.mime === 'application/pdf' ? (
+                        <iframe
+                          title="Comprovante PDF privado"
+                          src={receiptPreview.blobUrl}
+                          className="h-[65vh] w-full rounded border border-gold-300 bg-white"
+                        />
+                      ) : (
+                        <img
+                          src={receiptPreview.blobUrl}
+                          alt={`Comprovante Pix de ${receiptPreview.athleteName}`}
+                          className="max-h-[65vh] w-auto rounded border border-gold-300 bg-white object-contain"
+                        />
+                      )}
+                    </div>
+                    <div className="flex items-center justify-between gap-3 border-t border-gold-300 bg-white px-5 py-3">
+                      <a
+                        href={receiptPreview.blobUrl}
+                        download={receiptPreview.fileName}
+                        className="gold-outline-btn inline-flex items-center gap-1.5 rounded-md px-3.5 py-2 text-xs font-bold"
+                      >
+                        <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Baixar arquivo</span>
+                      </a>
+                      <button
+                        type="button"
+                        onClick={closeReceiptPreview}
+                        className="cursor-pointer rounded-md bg-obsidian-950 px-4 py-2 text-xs font-bold text-gold-300 hover:opacity-90"
+                      >
+                        Fechar
+                      </button>
+                    </div>
+                  </div>
                 </div>
               )}
             </div>

@@ -31,6 +31,7 @@ export interface PublicPaymentConfig {
   bankName: string;
   debitCardEnabled: boolean;
   checkoutUrl: string;
+  bankIntegrationConfigured?: boolean;
   updatedAt?: string;
   updatedBy?: string;
 }
@@ -39,7 +40,9 @@ export type PaymentHistoryAction =
   | 'notified'
   | 'confirmed'
   | 'rejected'
-  | 'webhook_confirmed';
+  | 'webhook_confirmed'
+  | 'recovery_requested'
+  | 'manual_linked';
 
 export interface PaymentHistoryEntry {
   id: string;
@@ -65,6 +68,10 @@ export interface PaymentCheckoutSession {
   paymentTransactionId?: string;
   paymentRejectedAt?: string;
   paymentRejectionReason?: string;
+  hasReceipt?: boolean;
+  paymentReceiptOriginalName?: string;
+  paymentRecoveryRequested?: boolean;
+  paymentRecoveryRequestedAt?: string;
   pixConfigured: boolean;
   pixPayload: string;
   qrSvg?: QrSvgData | null;
@@ -76,6 +83,7 @@ export interface PaymentCheckoutSession {
   bankName: string;
   debitCardEnabled?: boolean;
   checkoutUrl: string;
+  bankIntegrationConfigured?: boolean;
   createdAt: string;
 }
 
@@ -144,6 +152,14 @@ export interface AthleteRegistration {
   paymentRejectedAt?: string;
   paymentRejectedBy?: string;
   paymentRejectionReason?: string;
+  hasReceipt?: boolean;
+  paymentReceiptOriginalName?: string;
+  paymentReceiptMime?: string;
+  paymentReceiptUploadedAt?: string;
+  paymentRecoveryRequested?: boolean;
+  paymentRecoveryRequestedAt?: string;
+  paymentRecoveryNote?: string;
+  paymentLinkedManually?: boolean;
   paymentHistory?: PaymentHistoryEntry[];
 }
 
