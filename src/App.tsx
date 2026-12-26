@@ -4,6 +4,7 @@ import type {
   PaymentCheckoutSession,
   PaymentStatus,
   PublicPaymentConfig,
+  QrSvgData,
   RoyalCupDatabase,
 } from './types';
 import {
@@ -273,6 +274,7 @@ export default function App() {
             paymentStatus: PaymentStatus;
             pixConfigured: boolean;
             pixPayload: string;
+            qrSvg?: QrSvgData | null;
             qrDataUrl?: string;
             cnpjFormatted: string;
             merchantName: string;

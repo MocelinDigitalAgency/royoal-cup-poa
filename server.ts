@@ -386,6 +386,36 @@ function getStaticPixPayload(cfg: ServerPaymentConfig): string {
   });
 }
 
+interface QrSvgData {
+  size: number;
+  path: string;
+}
+
+function renderPixQrSvgData(pixPayload: string): QrSvgData | null {
+  if (!pixPayload) return null;
+  try {
+    const qr = QRCode.create(pixPayload, { errorCorrectionLevel: 'M' });
+    const size = qr.modules.size;
+    if (!Number.isInteger(size) || size <= 0) return null;
+    const parts: string[] = [];
+    for (let y = 0; y < size; y++) {
+      let x = 0;
+      while (x < size) {
+        if (qr.modules.get(x, y)) {
+          const start = x;
+          while (x < size && qr.modules.get(x, y)) x++;
+          parts.push(`M${start},${y}h${x - start}v1h-${x - start}z`);
+        } else {
+          x++;
+        }
+      }
+    }
+    return { size, path: parts.join('') };
+  } catch {
+    return null;
+  }
+}
+
 async function renderPixQrDataUrl(pixPayload: string): Promise<string> {
   if (!pixPayload) return '';
   try {
@@ -401,6 +431,85 @@ async function renderPixQrDataUrl(pixPayload: string): Promise<string> {
   } catch {
     return '';
   }
+}
+
+async function renderPixQrBuffer(pixPayload: string): Promise<Buffer | null> {
+  if (!pixPayload) return null;
+  try {
+    return await QRCode.toBuffer(pixPayload, {
+      type: 'png',
+      width: 360,
+      margin: 2,
+      errorCorrectionLevel: 'M',
+      color: {
+        dark: '#171206',
+        light: '#FFFFFF',
+      },
+    });
+  } catch {
+    return null;
+  }
+}
+
+function buildRotatingPixInfo(
+  cfg: ServerPaymentConfig,
+  rawRefInput: unknown,
+  forceRefresh: boolean,
+) {
+  const pixConfigured = Boolean(cfg.cnpjKey && isValidCnpjServer(cfg.cnpjKey));
+  const ttlSeconds = 300;
+  const now = Date.now();
+  const bucket = Math.floor(now / (ttlSeconds * 1000));
+  const expiresAt = forceRefresh
+    ? now + ttlSeconds * 1000
+    : (bucket + 1) * ttlSeconds * 1000;
+  const remainingSeconds = forceRefresh
+    ? ttlSeconds
+    : Math.max(1, Math.ceil((expiresAt - now) / 1000));
+
+  if (!pixConfigured) {
+    return {
+      pixConfigured: false,
+      pixPayload: '',
+      txId: '',
+      ttlSeconds,
+      remainingSeconds,
+      expiresAt,
+    };
+  }
+
+  const rawRef =
+    typeof rawRefInput === 'string'
+      ? rawRefInput.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12)
+      : '';
+  const rotationTag = forceRefresh
+    ? crypto.randomBytes(3).toString('hex').toUpperCase()
+    : crypto
+        .createHmac('sha256', SESSION_SECRET)
+        .update(`${bucket}:${rawRef}:${cfg.feeCents}`)
+        .digest('hex')
+        .slice(0, 6)
+        .toUpperCase();
+  const txId = rawRef
+    ? `${rawRef}T${rotationTag}`.slice(0, 25)
+    : `RCPOA${rotationTag}`;
+
+  const pixPayload = buildPixBrCode({
+    cnpjKey: cfg.cnpjKey,
+    merchantName: cfg.merchantName,
+    merchantCity: cfg.merchantCity,
+    amountCents: cfg.feeCents,
+    txId,
+  });
+
+  return {
+    pixConfigured: true,
+    pixPayload,
+    txId,
+    ttlSeconds,
+    remainingSeconds,
+    expiresAt,
+  };
 }
 
 function toPublicPaymentConfig(cfg: ServerPaymentConfig) {
@@ -925,12 +1034,16 @@ async function startServer() {
   app.get('/api/payment/config', async (_req: Request, res: Response) => {
     const cfg = getEffectivePaymentConfig();
     const publicCfg = toPublicPaymentConfig(cfg);
+    const qrSvg = publicCfg.pixConfigured
+      ? renderPixQrSvgData(publicCfg.pixPayload)
+      : null;
     const qrDataUrl = publicCfg.pixConfigured
       ? await renderPixQrDataUrl(publicCfg.pixPayload)
       : '';
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       ...publicCfg,
+      qrSvg,
       qrDataUrl,
     });
   });
@@ -1080,75 +1193,71 @@ async function startServer() {
   app.get('/api/payment/qrcode', async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const cfg = getEffectivePaymentConfig();
-    const pixConfigured = Boolean(cfg.cnpjKey && isValidCnpjServer(cfg.cnpjKey));
-    const ttlSeconds = 300;
-    const now = Date.now();
-    const forceRefresh = req.query.force === '1';
-    const bucket = Math.floor(now / (ttlSeconds * 1000));
-    const expiresAt = forceRefresh
-      ? now + ttlSeconds * 1000
-      : (bucket + 1) * ttlSeconds * 1000;
-    const remainingSeconds = forceRefresh
-      ? ttlSeconds
-      : Math.max(1, Math.ceil((expiresAt - now) / 1000));
+    const info = buildRotatingPixInfo(
+      cfg,
+      req.query.ref,
+      req.query.force === '1',
+    );
 
-    if (!pixConfigured) {
+    if (!info.pixConfigured) {
       res.json({
         pixConfigured: false,
         pixPayload: '',
+        qrSvg: null,
         qrDataUrl: '',
         amountCents: cfg.feeCents,
         cnpjFormatted: '',
         merchantName: '',
         merchantCity: cfg.merchantCity,
         bankName: cfg.bankName || 'Nubank PJ',
-        ttlSeconds,
-        remainingSeconds,
-        expiresAt: new Date(expiresAt).toISOString(),
+        ttlSeconds: info.ttlSeconds,
+        remainingSeconds: info.remainingSeconds,
+        expiresAt: new Date(info.expiresAt).toISOString(),
         txId: '',
       });
       return;
     }
 
-    const rawRef =
-      typeof req.query.ref === 'string'
-        ? req.query.ref.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12)
-        : '';
-    const rotationTag = forceRefresh
-      ? crypto.randomBytes(3).toString('hex').toUpperCase()
-      : crypto
-          .createHmac('sha256', SESSION_SECRET)
-          .update(`${bucket}:${rawRef}:${cfg.feeCents}`)
-          .digest('hex')
-          .slice(0, 6)
-          .toUpperCase();
-    const txId = rawRef
-      ? `${rawRef}T${rotationTag}`.slice(0, 25)
-      : `RCPOA${rotationTag}`;
-
-    const pixPayload = buildPixBrCode({
-      cnpjKey: cfg.cnpjKey,
-      merchantName: cfg.merchantName,
-      merchantCity: cfg.merchantCity,
-      amountCents: cfg.feeCents,
-      txId,
-    });
-    const qrDataUrl = await renderPixQrDataUrl(pixPayload);
+    const qrSvg = renderPixQrSvgData(info.pixPayload);
+    const qrDataUrl = await renderPixQrDataUrl(info.pixPayload);
 
     res.json({
       pixConfigured: true,
-      pixPayload,
+      pixPayload: info.pixPayload,
+      qrSvg,
       qrDataUrl,
       amountCents: cfg.feeCents,
       cnpjFormatted: formatCnpjServer(cfg.cnpjKey),
       merchantName: cfg.merchantName,
       merchantCity: cfg.merchantCity,
       bankName: cfg.bankName || 'Nubank PJ',
-      ttlSeconds,
-      remainingSeconds,
-      expiresAt: new Date(expiresAt).toISOString(),
-      txId,
+      ttlSeconds: info.ttlSeconds,
+      remainingSeconds: info.remainingSeconds,
+      expiresAt: new Date(info.expiresAt).toISOString(),
+      txId: info.txId,
     });
+  });
+
+  // Real PNG binary endpoint for the rotating Pix QR Code (cache-free fallback)
+  app.get('/api/payment/qrcode.png', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const cfg = getEffectivePaymentConfig();
+    const info = buildRotatingPixInfo(
+      cfg,
+      req.query.ref,
+      req.query.force === '1',
+    );
+    if (!info.pixConfigured || !info.pixPayload) {
+      res.status(404).end();
+      return;
+    }
+    const pngBuffer = await renderPixQrBuffer(info.pixPayload);
+    if (!pngBuffer) {
+      res.status(500).end();
+      return;
+    }
+    res.setHeader('Content-Type', 'image/png');
+    res.send(pngBuffer);
   });
 
   // Admin payment CNPJ config (requires verified organizer session token)
@@ -1315,6 +1424,7 @@ async function startServer() {
     const cfg = getEffectivePaymentConfig();
     const pixConfigured = Boolean(cfg.cnpjKey && isValidCnpjServer(cfg.cnpjKey));
     const staticPayload = pixConfigured ? getStaticPixPayload(cfg) : '';
+    const qrSvg = staticPayload ? renderPixQrSvgData(staticPayload) : null;
     const qrDataUrl = staticPayload ? await renderPixQrDataUrl(staticPayload) : '';
 
     res.json({
@@ -1329,6 +1439,7 @@ async function startServer() {
         paymentStatus: found.paymentStatus,
         pixConfigured,
         pixPayload: staticPayload,
+        qrSvg,
         qrDataUrl,
         cnpjFormatted: pixConfigured ? formatCnpjServer(cfg.cnpjKey) : '',
         merchantName: pixConfigured ? cfg.merchantName : '',
@@ -1464,6 +1575,7 @@ async function startServer() {
       paymentCfg.cnpjKey && isValidCnpjServer(paymentCfg.cnpjKey),
     );
     const pixPayload = pixConfigured ? getStaticPixPayload(paymentCfg) : '';
+    const qrSvg = pixPayload ? renderPixQrSvgData(pixPayload) : null;
     const qrDataUrl = pixPayload ? await renderPixQrDataUrl(pixPayload) : '';
 
     res.status(201).json({
@@ -1486,6 +1598,7 @@ async function startServer() {
         paymentStatus: entry.paymentStatus,
         pixConfigured,
         pixPayload,
+        qrSvg,
         qrDataUrl,
         cnpjFormatted: pixConfigured ? formatCnpjServer(paymentCfg.cnpjKey) : '',
         merchantName: pixConfigured ? paymentCfg.merchantName : '',

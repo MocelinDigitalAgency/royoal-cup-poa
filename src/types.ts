@@ -11,10 +11,16 @@ export type AwardCategoryKey =
   | 'best_goalkeeper'
   | 'mvp';
 
+export interface QrSvgData {
+  size: number;
+  path: string;
+}
+
 export interface PublicPaymentConfig {
   feeCents: number;
   pixConfigured: boolean;
   pixPayload?: string;
+  qrSvg?: QrSvgData | null;
   qrDataUrl?: string;
   envManaged: boolean;
   cnpjFormatted: string;
@@ -39,6 +45,7 @@ export interface PaymentCheckoutSession {
   paymentStatus: PaymentStatus;
   pixConfigured: boolean;
   pixPayload: string;
+  qrSvg?: QrSvgData | null;
   qrDataUrl?: string;
   cnpjFormatted: string;
   merchantName: string;

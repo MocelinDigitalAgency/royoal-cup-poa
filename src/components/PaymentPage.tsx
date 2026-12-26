@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import QRCode from 'qrcode';
 import {
   ArrowLeft,
   Building2,
@@ -19,6 +18,7 @@ import type {
   PaymentCheckoutSession,
   PaymentStatus,
   PublicPaymentConfig,
+  QrSvgData,
 } from '../types';
 import {
   formatBRL,
@@ -59,6 +59,7 @@ export function PaymentPage({
   const [rotatedMeta, setRotatedMeta] = useState<{
     pixConfigured: boolean;
     pixPayload: string;
+    qrSvg: QrSvgData | null;
     qrDataUrl: string;
     txId: string;
     amountCents?: number;
@@ -71,8 +72,9 @@ export function PaymentPage({
   const [refreshingQr, setRefreshingQr] = useState(false);
   const [qrUpdatedMsg, setQrUpdatedMsg] = useState('');
   const [qrError, setQrError] = useState(false);
+  const [qrImgFailed, setQrImgFailed] = useState(false);
+  const [qrPngVersion, setQrPngVersion] = useState(0);
 
-  const [clientQrDataUrl, setClientQrDataUrl] = useState<string>('');
   const [copied, setCopied] = useState<'pix' | 'cnpj' | null>(null);
   const [payerName, setPayerName] = useState('');
   const [receiptRef, setReceiptRef] = useState('');
@@ -93,14 +95,32 @@ export function PaymentPage({
     rotatedMeta?.amountCents ??
     publicConfig?.feeCents ??
     4000;
-  const fallbackPayload = session?.pixPayload || publicConfig?.pixPayload || '';
-  const pixPayload = rotatedMeta?.pixPayload || fallbackPayload;
-  const serverQrDataUrl =
-    (rotatedMeta?.pixPayload ? rotatedMeta.qrDataUrl : '') ||
-    session?.qrDataUrl ||
-    publicConfig?.qrDataUrl ||
-    '';
-  const qrDataUrl = serverQrDataUrl || clientQrDataUrl;
+  // Keep payload, SVG path, and PNG fallback strictly tied to the same source
+  const activeSource = rotatedMeta?.pixPayload
+    ? {
+        pixPayload: rotatedMeta.pixPayload,
+        qrSvg: rotatedMeta.qrSvg ?? null,
+        qrDataUrl: rotatedMeta.qrDataUrl || '',
+      }
+    : session?.pixPayload
+      ? {
+          pixPayload: session.pixPayload,
+          qrSvg: session.qrSvg ?? null,
+          qrDataUrl: session.qrDataUrl || '',
+        }
+      : {
+          pixPayload: publicConfig?.pixPayload || '',
+          qrSvg: publicConfig?.qrSvg ?? null,
+          qrDataUrl: publicConfig?.qrDataUrl || '',
+        };
+  const pixPayload = activeSource.pixPayload;
+  const activeQrSvg =
+    activeSource.qrSvg &&
+    activeSource.qrSvg.size > 0 &&
+    activeSource.qrSvg.path
+      ? activeSource.qrSvg
+      : null;
+  const activeQrDataUrl = activeSource.qrDataUrl;
   const rotatedTxId = rotatedMeta?.txId || '';
   const pixConfigured = Boolean(
     (rotatedMeta?.pixConfigured ||
@@ -108,6 +128,13 @@ export function PaymentPage({
       publicConfig?.pixConfigured) &&
       pixPayload,
   );
+  const qrPngUrl = (() => {
+    const params = new URLSearchParams();
+    if (session?.refCode) params.set('ref', session.refCode);
+    if (qrPngVersion > 0) params.set('v', String(qrPngVersion));
+    const qs = params.toString();
+    return `/api/payment/qrcode.png${qs ? `?${qs}` : ''}`;
+  })();
   const cnpjFormatted =
     session?.cnpjFormatted ||
     rotatedMeta?.cnpjFormatted ||
@@ -157,6 +184,7 @@ export function PaymentPage({
         const data = (await res.json()) as {
           pixConfigured?: boolean;
           pixPayload?: string;
+          qrSvg?: QrSvgData | null;
           qrDataUrl?: string;
           amountCents?: number;
           cnpjFormatted?: string;
@@ -170,6 +198,7 @@ export function PaymentPage({
           setRotatedMeta({
             pixConfigured: true,
             pixPayload: data.pixPayload,
+            qrSvg: data.qrSvg ?? null,
             qrDataUrl: data.qrDataUrl || '',
             txId: data.txId || '',
             amountCents: data.amountCents,
@@ -178,10 +207,13 @@ export function PaymentPage({
             merchantCity: data.merchantCity,
             bankName: data.bankName,
           });
+          setQrImgFailed(false);
+          setQrPngVersion((v) => v + 1);
         } else if (data.pixConfigured === false) {
           setRotatedMeta({
             pixConfigured: false,
             pixPayload: '',
+            qrSvg: null,
             qrDataUrl: '',
             txId: '',
           });
@@ -233,40 +265,10 @@ export function PaymentPage({
     return () => window.clearInterval(timer);
   }, [open, pixConfigured, paymentStatus, fetchFreshQrCode]);
 
-  // Client-side fallback QR rendering only if the server did not include qrDataUrl
+  // Reset image fallback error flag whenever QR payload updates
   useEffect(() => {
-    if (!open || !pixConfigured || !pixPayload || serverQrDataUrl) {
-      setClientQrDataUrl('');
-      return;
-    }
-
-    let cancelled = false;
-    QRCode.toDataURL(pixPayload, {
-      width: 360,
-      margin: 2,
-      errorCorrectionLevel: 'M',
-      color: {
-        dark: '#171206',
-        light: '#FFFFFF',
-      },
-    })
-      .then((url) => {
-        if (!cancelled) {
-          setClientQrDataUrl(url);
-          setQrError(false);
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setClientQrDataUrl('');
-          setQrError(true);
-        }
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [open, pixConfigured, pixPayload, serverQrDataUrl]);
+    setQrImgFailed(false);
+  }, [pixPayload, activeQrDataUrl]);
 
   useEffect(() => {
     setCopied(null);
@@ -804,18 +806,48 @@ export function PaymentPage({
 
                   <div className="flex flex-col items-center gap-5 sm:flex-row sm:items-start">
                     <div className="shrink-0 rounded-xl border-2 border-gold-400 bg-white p-3 shadow-sm">
-                      {qrDataUrl ? (
+                      {activeQrSvg ? (
+                        <svg
+                          viewBox={`-2 -2 ${activeQrSvg.size + 4} ${activeQrSvg.size + 4}`}
+                          width={192}
+                          height={192}
+                          role="img"
+                          aria-label={`QR Code Pix de ${formatBRL(amountCents)} para o CNPJ ${cnpjFormatted} (${bankName})`}
+                          className="block h-44 w-44 sm:h-48 sm:w-48"
+                          shapeRendering="crispEdges"
+                        >
+                          <rect
+                            x={-2}
+                            y={-2}
+                            width={activeQrSvg.size + 4}
+                            height={activeQrSvg.size + 4}
+                            fill="#FFFFFF"
+                          />
+                          <path d={activeQrSvg.path} fill="#171206" />
+                        </svg>
+                      ) : activeQrDataUrl && !qrImgFailed ? (
                         <img
-                          src={qrDataUrl}
+                          src={activeQrDataUrl}
                           alt={`QR Code Pix de ${formatBRL(amountCents)} para o CNPJ ${cnpjFormatted} (${bankName})`}
-                          className="h-44 w-44 object-contain sm:h-48 sm:w-48"
+                          className="block h-44 w-44 object-contain sm:h-48 sm:w-48"
+                          onError={() => setQrImgFailed(true)}
                         />
-                      ) : qrError ? (
+                      ) : pixConfigured && !qrImgFailed && !qrError ? (
+                        <img
+                          src={qrPngUrl}
+                          alt={`QR Code Pix de ${formatBRL(amountCents)} para o CNPJ ${cnpjFormatted} (${bankName})`}
+                          className="block h-44 w-44 object-contain sm:h-48 sm:w-48"
+                          onError={() => setQrImgFailed(true)}
+                        />
+                      ) : qrError || qrImgFailed ? (
                         <div className="flex h-44 w-44 flex-col items-center justify-center gap-2 p-3 text-center text-xs font-medium text-obsidian-800 sm:h-48 sm:w-48">
                           <span>Não foi possível exibir o QR Code agora.</span>
                           <button
                             type="button"
-                            onClick={() => void fetchFreshQrCode(true)}
+                            onClick={() => {
+                              setQrImgFailed(false);
+                              void fetchFreshQrCode(true);
+                            }}
                             className="cursor-pointer font-bold text-gold-800 underline decoration-gold-400 underline-offset-4 hover:text-obsidian-950"
                           >
                             Tentar novamente
