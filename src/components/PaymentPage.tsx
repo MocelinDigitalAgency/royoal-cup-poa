@@ -84,8 +84,6 @@ export function PaymentPage({
   const [notifyError, setNotifyError] = useState('');
   const [notifySuccess, setNotifySuccess] = useState(false);
 
-  const [lookupMode, setLookupMode] = useState<'name' | 'ref'>('name');
-  const [lookupRef, setLookupRef] = useState('');
   const [lookupName, setLookupName] = useState('');
   const [lookupTeam, setLookupTeam] = useState('');
   const [lookingUp, setLookingUp] = useState(false);
@@ -362,15 +360,13 @@ export function PaymentPage({
     setLookupError('');
     setLookingUp(true);
     try {
-      const body =
-        lookupMode === 'ref'
-          ? { refCode: lookupRef.trim() }
-          : { fullName: lookupName.trim(), teamName: lookupTeam.trim() };
-
       const response = await fetch('/api/payments/lookup', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
+        body: JSON.stringify({
+          fullName: lookupName.trim(),
+          teamName: lookupTeam.trim(),
+        }),
       });
       const data = (await response.json()) as {
         ok?: boolean;
@@ -528,15 +524,7 @@ export function PaymentPage({
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-4 border-t border-gold-300/60 pt-5 sm:grid-cols-4">
-                  <div>
-                    <p className="text-[11px] font-semibold tracking-[0.06em] text-gold-700 uppercase">
-                      Protocolo
-                    </p>
-                    <p className="mt-1 font-mono text-sm font-bold text-obsidian-950">
-                      {session.refCode || '—'}
-                    </p>
-                  </div>
+                <div className="grid grid-cols-1 gap-4 border-t border-gold-300/60 pt-5 sm:grid-cols-3">
                   <div>
                     <p className="text-[11px] font-semibold tracking-[0.06em] text-gold-700 uppercase">
                       Equipe
@@ -624,36 +612,6 @@ export function PaymentPage({
                       <Search className="h-3.5 w-3.5" aria-hidden="true" />
                       <span>Identificar atleta inscrito</span>
                     </p>
-                    <div className="flex gap-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setLookupMode('name');
-                          setLookupError('');
-                        }}
-                        className={`cursor-pointer rounded px-3 py-1 text-[11px] font-bold transition-colors ${
-                          lookupMode === 'name'
-                            ? 'bg-gold-400 text-obsidian-950'
-                            : 'border border-gold-300 bg-white text-gold-800 hover:border-gold-600'
-                        }`}
-                      >
-                        Nome + Equipe
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setLookupMode('ref');
-                          setLookupError('');
-                        }}
-                        className={`cursor-pointer rounded px-3 py-1 text-[11px] font-bold transition-colors ${
-                          lookupMode === 'ref'
-                            ? 'bg-gold-400 text-obsidian-950'
-                            : 'border border-gold-300 bg-white text-gold-800 hover:border-gold-600'
-                        }`}
-                      >
-                        Protocolo
-                      </button>
-                    </div>
                   </div>
 
                   {lookupError && (
@@ -665,82 +623,51 @@ export function PaymentPage({
                     </p>
                   )}
 
-                  {lookupMode === 'name' ? (
-                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-12 sm:items-end">
-                      <div className="sm:col-span-5">
-                        <label
-                          htmlFor="lookup-name"
-                          className="block text-[11px] font-bold tracking-[0.05em] text-gold-800"
-                        >
-                          Nome completo do atleta
-                        </label>
-                        <input
-                          id="lookup-name"
-                          type="text"
-                          required
-                          placeholder="Como informado na inscrição"
-                          value={lookupName}
-                          onChange={(e) => setLookupName(e.target.value)}
-                          className={inputClass}
-                        />
-                      </div>
-                      <div className="sm:col-span-4">
-                        <label
-                          htmlFor="lookup-team"
-                          className="block text-[11px] font-bold tracking-[0.05em] text-gold-800"
-                        >
-                          Nome da equipe
-                        </label>
-                        <input
-                          id="lookup-team"
-                          type="text"
-                          required
-                          placeholder="Nome da equipe"
-                          value={lookupTeam}
-                          onChange={(e) => setLookupTeam(e.target.value)}
-                          className={inputClass}
-                        />
-                      </div>
-                      <div className="sm:col-span-3">
-                        <button
-                          type="submit"
-                          disabled={lookingUp}
-                          className="gold-metallic-btn flex h-[42px] w-full cursor-pointer items-center justify-center rounded-md px-4 text-xs font-bold tracking-[0.05em] disabled:opacity-60"
-                        >
-                          {lookingUp ? 'CONSULTANDO...' : 'VER MEU STATUS'}
-                        </button>
-                      </div>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-12 sm:items-end">
+                    <div className="sm:col-span-5">
+                      <label
+                        htmlFor="lookup-name"
+                        className="block text-[11px] font-bold tracking-[0.05em] text-gold-800"
+                      >
+                        Nome completo do atleta
+                      </label>
+                      <input
+                        id="lookup-name"
+                        type="text"
+                        required
+                        placeholder="Como informado na inscrição"
+                        value={lookupName}
+                        onChange={(e) => setLookupName(e.target.value)}
+                        className={inputClass}
+                      />
                     </div>
-                  ) : (
-                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-12 sm:items-end">
-                      <div className="sm:col-span-9">
-                        <label
-                          htmlFor="lookup-ref"
-                          className="block text-[11px] font-bold tracking-[0.05em] text-gold-800"
-                        >
-                          Protocolo da inscrição
-                        </label>
-                        <input
-                          id="lookup-ref"
-                          type="text"
-                          required
-                          placeholder="Ex.: RCA1B2C3D4"
-                          value={lookupRef}
-                          onChange={(e) => setLookupRef(e.target.value.toUpperCase())}
-                          className={`${inputClass} font-mono`}
-                        />
-                      </div>
-                      <div className="sm:col-span-3">
-                        <button
-                          type="submit"
-                          disabled={lookingUp}
-                          className="gold-metallic-btn flex h-[42px] w-full cursor-pointer items-center justify-center rounded-md px-4 text-xs font-bold tracking-[0.05em] disabled:opacity-60"
-                        >
-                          {lookingUp ? 'CONSULTANDO...' : 'VER MEU STATUS'}
-                        </button>
-                      </div>
+                    <div className="sm:col-span-4">
+                      <label
+                        htmlFor="lookup-team"
+                        className="block text-[11px] font-bold tracking-[0.05em] text-gold-800"
+                      >
+                        Nome da equipe
+                      </label>
+                      <input
+                        id="lookup-team"
+                        type="text"
+                        required
+                        placeholder="Nome da equipe"
+                        value={lookupTeam}
+                        onChange={(e) => setLookupTeam(e.target.value)}
+                        className={inputClass}
+                      />
                     </div>
-                  )}
+                    <div className="sm:col-span-3">
+                      <button
+                        type="submit"
+                        disabled={lookingUp}
+                        className="gold-metallic-btn flex h-[42px] w-full cursor-pointer items-center justify-center rounded-md px-4 text-xs font-bold tracking-[0.05em] disabled:opacity-60"
+                      >
+                        {lookingUp ? 'CONSULTANDO...' : 'VER MEU STATUS'}
+                      </button>
+                    </div>
+                  </div>
 
                   <p className="text-[11px] text-gold-700">
                     Ainda não fez sua inscrição?{' '}
