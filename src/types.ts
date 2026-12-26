@@ -15,6 +15,7 @@ export interface PublicPaymentConfig {
   feeCents: number;
   pixConfigured: boolean;
   pixPayload?: string;
+  qrDataUrl?: string;
   envManaged: boolean;
   cnpjFormatted: string;
   cnpjDigits?: string;
@@ -38,6 +39,7 @@ export interface PaymentCheckoutSession {
   paymentStatus: PaymentStatus;
   pixConfigured: boolean;
   pixPayload: string;
+  qrDataUrl?: string;
   cnpjFormatted: string;
   merchantName: string;
   merchantCity: string;

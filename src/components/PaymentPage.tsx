@@ -56,13 +56,23 @@ export function PaymentPage({
   onBackToSite,
   onGoToRegistration,
 }: PaymentPageProps) {
-  const [rotatedPayload, setRotatedPayload] = useState<string>('');
-  const [rotatedTxId, setRotatedTxId] = useState<string>('');
+  const [rotatedMeta, setRotatedMeta] = useState<{
+    pixConfigured: boolean;
+    pixPayload: string;
+    qrDataUrl: string;
+    txId: string;
+    amountCents?: number;
+    cnpjFormatted?: string;
+    merchantName?: string;
+    merchantCity?: string;
+    bankName?: string;
+  } | null>(null);
   const [secondsLeft, setSecondsLeft] = useState<number>(QR_REFRESH_SECONDS);
   const [refreshingQr, setRefreshingQr] = useState(false);
   const [qrUpdatedMsg, setQrUpdatedMsg] = useState('');
+  const [qrError, setQrError] = useState(false);
 
-  const [qrDataUrl, setQrDataUrl] = useState<string>('');
+  const [clientQrDataUrl, setClientQrDataUrl] = useState<string>('');
   const [copied, setCopied] = useState<'pix' | 'cnpj' | null>(null);
   const [payerName, setPayerName] = useState('');
   const [receiptRef, setReceiptRef] = useState('');
@@ -78,19 +88,46 @@ export function PaymentPage({
   const [lookingUp, setLookingUp] = useState(false);
   const [lookupError, setLookupError] = useState('');
 
-  const amountCents = session?.amountCents ?? publicConfig?.feeCents ?? 4000;
+  const amountCents =
+    session?.amountCents ??
+    rotatedMeta?.amountCents ??
+    publicConfig?.feeCents ??
+    4000;
   const fallbackPayload = session?.pixPayload || publicConfig?.pixPayload || '';
-  const pixPayload = rotatedPayload || fallbackPayload;
+  const pixPayload = rotatedMeta?.pixPayload || fallbackPayload;
+  const serverQrDataUrl =
+    (rotatedMeta?.pixPayload ? rotatedMeta.qrDataUrl : '') ||
+    session?.qrDataUrl ||
+    publicConfig?.qrDataUrl ||
+    '';
+  const qrDataUrl = serverQrDataUrl || clientQrDataUrl;
+  const rotatedTxId = rotatedMeta?.txId || '';
   const pixConfigured = Boolean(
-    (session?.pixConfigured || publicConfig?.pixConfigured) && pixPayload,
+    (rotatedMeta?.pixConfigured ||
+      session?.pixConfigured ||
+      publicConfig?.pixConfigured) &&
+      pixPayload,
   );
   const cnpjFormatted =
-    session?.cnpjFormatted || publicConfig?.cnpjFormatted || '';
+    session?.cnpjFormatted ||
+    rotatedMeta?.cnpjFormatted ||
+    publicConfig?.cnpjFormatted ||
+    '';
   const merchantName =
-    session?.merchantName || publicConfig?.merchantName || 'Royal Cup POA';
-  const bankName = session?.bankName || publicConfig?.bankName || 'Nubank PJ';
+    session?.merchantName ||
+    rotatedMeta?.merchantName ||
+    publicConfig?.merchantName ||
+    'Royal Cup POA';
+  const bankName =
+    session?.bankName ||
+    rotatedMeta?.bankName ||
+    publicConfig?.bankName ||
+    'Nubank PJ';
   const merchantCity =
-    session?.merchantCity || publicConfig?.merchantCity || 'Porto Alegre';
+    session?.merchantCity ||
+    rotatedMeta?.merchantCity ||
+    publicConfig?.merchantCity ||
+    'Porto Alegre';
   const checkoutUrl = session?.checkoutUrl || publicConfig?.checkoutUrl || '';
   const safeCheckoutUrl = isSafeHttpUrl(checkoutUrl) ? checkoutUrl : '';
   const debitCardEnabled = Boolean(
@@ -103,6 +140,7 @@ export function PaymentPage({
   const fetchFreshQrCode = useCallback(
     async (showNotice = false) => {
       setRefreshingQr(true);
+      setQrError(false);
       try {
         const params = new URLSearchParams();
         if (session?.refCode) params.set('ref', session.refCode);
@@ -112,16 +150,41 @@ export function PaymentPage({
           `/api/payment/qrcode${queryString ? `?${queryString}` : ''}`,
           { cache: 'no-store' },
         );
-        if (!res.ok) return;
+        if (!res.ok) {
+          setQrError(true);
+          return;
+        }
         const data = (await res.json()) as {
           pixConfigured?: boolean;
           pixPayload?: string;
+          qrDataUrl?: string;
+          amountCents?: number;
+          cnpjFormatted?: string;
+          merchantName?: string;
+          merchantCity?: string;
+          bankName?: string;
           remainingSeconds?: number;
           txId?: string;
         };
         if (data.pixConfigured && data.pixPayload) {
-          setRotatedPayload(data.pixPayload);
-          setRotatedTxId(data.txId || '');
+          setRotatedMeta({
+            pixConfigured: true,
+            pixPayload: data.pixPayload,
+            qrDataUrl: data.qrDataUrl || '',
+            txId: data.txId || '',
+            amountCents: data.amountCents,
+            cnpjFormatted: data.cnpjFormatted,
+            merchantName: data.merchantName,
+            merchantCity: data.merchantCity,
+            bankName: data.bankName,
+          });
+        } else if (data.pixConfigured === false) {
+          setRotatedMeta({
+            pixConfigured: false,
+            pixPayload: '',
+            qrDataUrl: '',
+            txId: '',
+          });
         }
         setSecondsLeft(
           showNotice
@@ -138,7 +201,7 @@ export function PaymentPage({
           }, 3000);
         }
       } catch {
-        // Keep current payload and retry next cycle
+        setQrError(true);
         setSecondsLeft(QR_REFRESH_SECONDS);
       } finally {
         setRefreshingQr(false);
@@ -170,16 +233,16 @@ export function PaymentPage({
     return () => window.clearInterval(timer);
   }, [open, pixConfigured, paymentStatus, fetchFreshQrCode]);
 
-  // Render QR Code locally with zero external calls (dark obsidian on crisp white)
+  // Client-side fallback QR rendering only if the server did not include qrDataUrl
   useEffect(() => {
-    if (!open || !pixConfigured || !pixPayload) {
-      setQrDataUrl('');
+    if (!open || !pixConfigured || !pixPayload || serverQrDataUrl) {
+      setClientQrDataUrl('');
       return;
     }
 
     let cancelled = false;
     QRCode.toDataURL(pixPayload, {
-      width: 320,
+      width: 360,
       margin: 2,
       errorCorrectionLevel: 'M',
       color: {
@@ -188,16 +251,22 @@ export function PaymentPage({
       },
     })
       .then((url) => {
-        if (!cancelled) setQrDataUrl(url);
+        if (!cancelled) {
+          setClientQrDataUrl(url);
+          setQrError(false);
+        }
       })
       .catch(() => {
-        if (!cancelled) setQrDataUrl('');
+        if (!cancelled) {
+          setClientQrDataUrl('');
+          setQrError(true);
+        }
       });
 
     return () => {
       cancelled = true;
     };
-  }, [open, pixConfigured, pixPayload]);
+  }, [open, pixConfigured, pixPayload, serverQrDataUrl]);
 
   useEffect(() => {
     setCopied(null);
@@ -741,6 +810,17 @@ export function PaymentPage({
                           alt={`QR Code Pix de ${formatBRL(amountCents)} para o CNPJ ${cnpjFormatted} (${bankName})`}
                           className="h-44 w-44 object-contain sm:h-48 sm:w-48"
                         />
+                      ) : qrError ? (
+                        <div className="flex h-44 w-44 flex-col items-center justify-center gap-2 p-3 text-center text-xs font-medium text-obsidian-800 sm:h-48 sm:w-48">
+                          <span>Não foi possível exibir o QR Code agora.</span>
+                          <button
+                            type="button"
+                            onClick={() => void fetchFreshQrCode(true)}
+                            className="cursor-pointer font-bold text-gold-800 underline decoration-gold-400 underline-offset-4 hover:text-obsidian-950"
+                          >
+                            Tentar novamente
+                          </button>
+                        </div>
                       ) : (
                         <div className="flex h-44 w-44 items-center justify-center text-xs font-semibold text-gold-700 sm:h-48 sm:w-48">
                           Gerando QR Code...

@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import express, { type Request, type Response } from 'express';
+import QRCode from 'qrcode';
 
 dotenv.config();
 
@@ -383,6 +384,23 @@ function getStaticPixPayload(cfg: ServerPaymentConfig): string {
     amountCents: cfg.feeCents,
     txId: STATIC_PIX_TXID,
   });
+}
+
+async function renderPixQrDataUrl(pixPayload: string): Promise<string> {
+  if (!pixPayload) return '';
+  try {
+    return await QRCode.toDataURL(pixPayload, {
+      width: 360,
+      margin: 2,
+      errorCorrectionLevel: 'M',
+      color: {
+        dark: '#171206',
+        light: '#FFFFFF',
+      },
+    });
+  } catch {
+    return '';
+  }
 }
 
 function toPublicPaymentConfig(cfg: ServerPaymentConfig) {
@@ -904,9 +922,17 @@ async function startServer() {
   });
 
   // Public payment config (non-PII fee & official CNPJ receiving data)
-  app.get('/api/payment/config', (_req: Request, res: Response) => {
+  app.get('/api/payment/config', async (_req: Request, res: Response) => {
     const cfg = getEffectivePaymentConfig();
-    res.json(toPublicPaymentConfig(cfg));
+    const publicCfg = toPublicPaymentConfig(cfg);
+    const qrDataUrl = publicCfg.pixConfigured
+      ? await renderPixQrDataUrl(publicCfg.pixPayload)
+      : '';
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ...publicCfg,
+      qrDataUrl,
+    });
   });
 
   // Public site contact & regulation settings (synced across organizers & visitors)
@@ -1051,7 +1077,8 @@ async function startServer() {
   );
 
   // Rotates Pix BR Code every 5 minutes (300 seconds) with a fresh alphanumeric TxID
-  app.get('/api/payment/qrcode', (req: Request, res: Response) => {
+  app.get('/api/payment/qrcode', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
     const cfg = getEffectivePaymentConfig();
     const pixConfigured = Boolean(cfg.cnpjKey && isValidCnpjServer(cfg.cnpjKey));
     const ttlSeconds = 300;
@@ -1069,7 +1096,12 @@ async function startServer() {
       res.json({
         pixConfigured: false,
         pixPayload: '',
+        qrDataUrl: '',
         amountCents: cfg.feeCents,
+        cnpjFormatted: '',
+        merchantName: '',
+        merchantCity: cfg.merchantCity,
+        bankName: cfg.bankName || 'Nubank PJ',
         ttlSeconds,
         remainingSeconds,
         expiresAt: new Date(expiresAt).toISOString(),
@@ -1101,11 +1133,17 @@ async function startServer() {
       amountCents: cfg.feeCents,
       txId,
     });
+    const qrDataUrl = await renderPixQrDataUrl(pixPayload);
 
     res.json({
       pixConfigured: true,
       pixPayload,
+      qrDataUrl,
       amountCents: cfg.feeCents,
+      cnpjFormatted: formatCnpjServer(cfg.cnpjKey),
+      merchantName: cfg.merchantName,
+      merchantCity: cfg.merchantCity,
+      bankName: cfg.bankName || 'Nubank PJ',
       ttlSeconds,
       remainingSeconds,
       expiresAt: new Date(expiresAt).toISOString(),
@@ -1227,7 +1265,7 @@ async function startServer() {
 
   // Public privacy-safe athlete lookup for the permanent /pagamento route
   // Never exposes phone, age, or other athletes; never returns a paymentToken.
-  app.post('/api/payments/lookup', (req: Request, res: Response) => {
+  app.post('/api/payments/lookup', async (req: Request, res: Response) => {
     if (!checkLookupRateLimit(req)) {
       res.status(429).json({
         error: 'Muitas consultas em sequência. Aguarde alguns minutos e tente novamente.',
@@ -1276,6 +1314,8 @@ async function startServer() {
 
     const cfg = getEffectivePaymentConfig();
     const pixConfigured = Boolean(cfg.cnpjKey && isValidCnpjServer(cfg.cnpjKey));
+    const staticPayload = pixConfigured ? getStaticPixPayload(cfg) : '';
+    const qrDataUrl = staticPayload ? await renderPixQrDataUrl(staticPayload) : '';
 
     res.json({
       ok: true,
@@ -1288,7 +1328,8 @@ async function startServer() {
         amountCents: found.paymentAmountCents,
         paymentStatus: found.paymentStatus,
         pixConfigured,
-        pixPayload: pixConfigured ? getStaticPixPayload(cfg) : '',
+        pixPayload: staticPayload,
+        qrDataUrl,
         cnpjFormatted: pixConfigured ? formatCnpjServer(cfg.cnpjKey) : '',
         merchantName: pixConfigured ? cfg.merchantName : '',
         merchantCity: cfg.merchantCity,
@@ -1301,7 +1342,7 @@ async function startServer() {
   });
 
   // Public athlete registration endpoint (sends directly to organizers' server inbox & opens payment)
-  app.post('/api/registrations', (req: Request, res: Response) => {
+  app.post('/api/registrations', async (req: Request, res: Response) => {
     const body = (req.body ?? {}) as {
       fullName?: unknown;
       age?: unknown;
@@ -1423,6 +1464,7 @@ async function startServer() {
       paymentCfg.cnpjKey && isValidCnpjServer(paymentCfg.cnpjKey),
     );
     const pixPayload = pixConfigured ? getStaticPixPayload(paymentCfg) : '';
+    const qrDataUrl = pixPayload ? await renderPixQrDataUrl(pixPayload) : '';
 
     res.status(201).json({
       ok: true,
@@ -1444,6 +1486,7 @@ async function startServer() {
         paymentStatus: entry.paymentStatus,
         pixConfigured,
         pixPayload,
+        qrDataUrl,
         cnpjFormatted: pixConfigured ? formatCnpjServer(paymentCfg.cnpjKey) : '',
         merchantName: pixConfigured ? paymentCfg.merchantName : '',
         merchantCity: paymentCfg.merchantCity,

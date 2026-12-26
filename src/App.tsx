@@ -68,7 +68,7 @@ export default function App() {
 
   const loadPaymentConfig = useCallback(async () => {
     try {
-      const res = await fetch('/api/payment/config');
+      const res = await fetch('/api/payment/config', { cache: 'no-store' });
       if (!res.ok) return;
       const data = (await res.json()) as PublicPaymentConfig;
       setPaymentConfig(data);
@@ -273,6 +273,7 @@ export default function App() {
             paymentStatus: PaymentStatus;
             pixConfigured: boolean;
             pixPayload: string;
+            qrDataUrl?: string;
             cnpjFormatted: string;
             merchantName: string;
             merchantCity: string;
