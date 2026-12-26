@@ -96,6 +96,22 @@ interface ServerPaymentConfig {
   updatedBy: string;
 }
 
+type PaymentHistoryActionServer =
+  | 'notified'
+  | 'confirmed'
+  | 'rejected'
+  | 'webhook_confirmed';
+
+interface PaymentHistoryEntryServer {
+  id: string;
+  action: PaymentHistoryActionServer;
+  at: string;
+  actor: string;
+  amountCents: number;
+  transactionId?: string;
+  note?: string;
+}
+
 interface ServerAthleteRegistration {
   id: string;
   fullName: string;
@@ -119,6 +135,60 @@ interface ServerAthleteRegistration {
   paymentNotifiedAt?: string;
   paymentConfirmedAt?: string;
   paymentConfirmedBy?: string;
+  paymentTransactionId?: string;
+  paymentRejectedAt?: string;
+  paymentRejectedBy?: string;
+  paymentRejectionReason?: string;
+  paymentHistory?: PaymentHistoryEntryServer[];
+}
+
+function normalizeTransactionIdServer(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, '')
+    .replace(/[^A-Z0-9._-]/g, '')
+    .slice(0, 64);
+}
+
+function findDuplicateTransactionOwner(
+  list: ServerAthleteRegistration[],
+  txId: string,
+  excludeRegId: string,
+): ServerAthleteRegistration | undefined {
+  const norm = normalizeTransactionIdServer(txId);
+  if (!norm) return undefined;
+  return list.find(
+    (item) =>
+      item.id !== excludeRegId &&
+      Boolean(item.paymentTransactionId) &&
+      normalizeTransactionIdServer(item.paymentTransactionId) === norm,
+  );
+}
+
+function generateUniqueManualTransactionId(
+  list: ServerAthleteRegistration[],
+): string {
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const candidate = `MAN-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+    if (!findDuplicateTransactionOwner(list, candidate, '')) {
+      return candidate;
+    }
+  }
+  return `MAN-${Date.now().toString(36).toUpperCase()}`;
+}
+
+function appendPaymentHistory(
+  existing: PaymentHistoryEntryServer[] | undefined,
+  entry: Omit<PaymentHistoryEntryServer, 'id'>,
+): PaymentHistoryEntryServer[] {
+  const list = Array.isArray(existing) ? existing : [];
+  const next: PaymentHistoryEntryServer = {
+    id: `pay_${crypto.randomBytes(4).toString('hex')}`,
+    ...entry,
+  };
+  return [next, ...list].slice(0, 50);
 }
 
 function readRegistrationsFile(): ServerAthleteRegistration[] {
@@ -172,6 +242,48 @@ function readRegistrationsFile(): ServerAthleteRegistration[] {
         : undefined,
       paymentConfirmedBy: item.paymentConfirmedBy
         ? String(item.paymentConfirmedBy)
+        : undefined,
+      paymentTransactionId: item.paymentTransactionId
+        ? normalizeTransactionIdServer(item.paymentTransactionId)
+        : undefined,
+      paymentRejectedAt: item.paymentRejectedAt
+        ? String(item.paymentRejectedAt)
+        : undefined,
+      paymentRejectedBy: item.paymentRejectedBy
+        ? String(item.paymentRejectedBy)
+        : undefined,
+      paymentRejectionReason: item.paymentRejectionReason
+        ? String(item.paymentRejectionReason).slice(0, 160)
+        : undefined,
+      paymentHistory: Array.isArray(item.paymentHistory)
+        ? item.paymentHistory
+            .filter(
+              (h): h is PaymentHistoryEntryServer =>
+                Boolean(h) &&
+                typeof h === 'object' &&
+                typeof (h as PaymentHistoryEntryServer).at === 'string' &&
+                ((h as PaymentHistoryEntryServer).action === 'notified' ||
+                  (h as PaymentHistoryEntryServer).action === 'confirmed' ||
+                  (h as PaymentHistoryEntryServer).action === 'rejected' ||
+                  (h as PaymentHistoryEntryServer).action === 'webhook_confirmed'),
+            )
+            .slice(0, 50)
+            .map((h) => ({
+              id: String(h.id || `pay_${crypto.randomBytes(4).toString('hex')}`),
+              action: h.action,
+              at: String(h.at),
+              actor: String(h.actor || 'Organização').slice(0, 80),
+              amountCents:
+                typeof h.amountCents === 'number' &&
+                Number.isFinite(h.amountCents) &&
+                h.amountCents > 0
+                  ? Math.floor(h.amountCents)
+                  : DEFAULT_FEE_CENTS,
+              transactionId: h.transactionId
+                ? normalizeTransactionIdServer(h.transactionId)
+                : undefined,
+              note: h.note ? String(h.note).slice(0, 200) : undefined,
+            }))
         : undefined,
     }));
   } catch {
@@ -1398,6 +1510,11 @@ async function startServer() {
         jerseyNumber: found.jerseyNumber,
         amountCents: found.paymentAmountCents,
         paymentStatus: found.paymentStatus,
+        paymentNotifiedAt: found.paymentNotifiedAt,
+        paymentConfirmedAt: found.paymentConfirmedAt,
+        paymentTransactionId: found.paymentTransactionId,
+        paymentRejectedAt: found.paymentRejectedAt,
+        paymentRejectionReason: found.paymentRejectionReason,
         pixConfigured,
         pixPayload: staticPayload,
         qrSvg,
@@ -1606,7 +1723,12 @@ async function startServer() {
     }
 
     if (current.paymentStatus === 'paid') {
-      res.json({ ok: true, paymentStatus: 'paid' });
+      res.json({
+        ok: true,
+        paymentStatus: 'paid',
+        paymentConfirmedAt: current.paymentConfirmedAt || null,
+        paymentTransactionId: current.paymentTransactionId || null,
+      });
       return;
     }
 
@@ -1623,13 +1745,6 @@ async function startServer() {
       });
       return;
     }
-    if (!isValidPixKeyValueServer(receiptRef)) {
-      res.status(400).json({
-        error:
-          'Digite a chave Pix real utilizada (CPF, CNPJ, e-mail, celular com DDD ou chave aleatória UUID). Não escreva "chave selecionada".',
-      });
-      return;
-    }
     if (payerBank.length < 2) {
       res.status(400).json({
         error: 'Informe através de qual banco o pagamento foi realizado.',
@@ -1637,20 +1752,52 @@ async function startServer() {
       return;
     }
 
+    // Optional transaction/E2E reference: block reusing a confirmed transaction ID from another athlete
+    if (receiptRef && !/\s/.test(receiptRef) && receiptRef.length >= 10) {
+      const duplicateOwner = findDuplicateTransactionOwner(existing, receiptRef, id);
+      if (duplicateOwner) {
+        res.status(409).json({
+          error:
+            'Este identificador de transação já foi utilizado para confirmar outra inscrição.',
+        });
+        return;
+      }
+    }
+
+    const now = new Date().toISOString();
     existing[index] = {
       ...current,
       paymentStatus: 'under_review',
       paymentPayerName: payerName,
-      paymentReceiptRef: receiptRef,
+      paymentReceiptRef: receiptRef || undefined,
       paymentPayerBank: payerBank,
-      paymentNotifiedAt: new Date().toISOString(),
+      paymentNotifiedAt: now,
+      paymentRejectedAt: undefined,
+      paymentRejectedBy: undefined,
+      paymentRejectionReason: undefined,
+      paymentHistory: appendPaymentHistory(current.paymentHistory, {
+        action: 'notified',
+        at: now,
+        actor: payerName,
+        amountCents: current.paymentAmountCents,
+        transactionId:
+          receiptRef && !/\s/.test(receiptRef) && receiptRef.length >= 10
+            ? normalizeTransactionIdServer(receiptRef)
+            : undefined,
+        note: [
+          `Banco: ${payerBank}`,
+          receiptRef ? `Ref.: ${receiptRef}` : '',
+        ]
+          .filter(Boolean)
+          .join(' · '),
+      }),
     };
     writeRegistrationsFile(existing);
 
     res.json({
       ok: true,
       paymentStatus: 'under_review',
-      paymentNotifiedAt: existing[index].paymentNotifiedAt,
+      paymentNotifiedAt: now,
     });
   });
 
@@ -1677,12 +1824,16 @@ async function startServer() {
       ok: true,
       paymentStatus: found.paymentStatus,
       registrationStatus: found.status,
+      paymentNotifiedAt: found.paymentNotifiedAt || null,
       paymentConfirmedAt: found.paymentConfirmedAt || null,
+      paymentTransactionId: found.paymentTransactionId || null,
+      paymentRejectedAt: found.paymentRejectedAt || null,
+      paymentRejectionReason: found.paymentRejectionReason || null,
     });
   });
 
   // Real-time payment webhook for compatible bank/PSP gateways (Efí, Mercado Pago, Asaas, etc.)
-  // Disabled (503) until PAYMENT_WEBHOOK_SECRET is configured in Settings -> Secrets.
+  // Disabled (503) until PAYMENT_WEBHOOK_SECRET is configured in server environment variables.
   app.post('/api/payments/webhook', (req: Request, res: Response) => {
     const secret = process.env.PAYMENT_WEBHOOK_SECRET?.trim() || '';
     if (!secret) {
@@ -1705,6 +1856,12 @@ async function startServer() {
       refCode?: unknown;
       registrationId?: unknown;
       status?: unknown;
+      transactionId?: unknown;
+      endToEndId?: unknown;
+      txId?: unknown;
+      txid?: unknown;
+      amountCents?: unknown;
+      amount?: unknown;
     };
     const isPaidEvent =
       body.status === 'paid' ||
@@ -1728,6 +1885,10 @@ async function startServer() {
       return;
     }
 
+    const incomingTxId = normalizeTransactionIdServer(
+      body.transactionId ?? body.endToEndId ?? body.txId ?? body.txid,
+    );
+
     const existing = readRegistrationsFile();
     const index = existing.findIndex(
       (item) =>
@@ -1740,15 +1901,88 @@ async function startServer() {
     }
 
     const current = existing[index];
+
+    // Verify paid amount matches required fee when provided by the bank/PSP payload
+    const reportedCents =
+      typeof body.amountCents === 'number' && Number.isFinite(body.amountCents)
+        ? Math.round(body.amountCents)
+        : typeof body.amount === 'number' && Number.isFinite(body.amount)
+          ? Math.round(body.amount * 100)
+          : null;
+    if (reportedCents !== null && reportedCents < current.paymentAmountCents) {
+      res.status(400).json({
+        error: 'Valor recebido inferior à taxa obrigatória de inscrição.',
+      });
+      return;
+    }
+
+    // Prevent reusing the same transaction ID across different athletes
+    if (incomingTxId) {
+      const duplicateOwner = findDuplicateTransactionOwner(
+        existing,
+        incomingTxId,
+        current.id,
+      );
+      if (duplicateOwner) {
+        res.status(409).json({
+          error: 'Transação já vinculada a outra inscrição.',
+        });
+        return;
+      }
+    }
+
+    // Idempotent replay when already confirmed for the same athlete
+    if (current.paymentStatus === 'paid') {
+      if (
+        incomingTxId &&
+        current.paymentTransactionId &&
+        normalizeTransactionIdServer(current.paymentTransactionId) !== incomingTxId
+      ) {
+        res.status(409).json({
+          error: 'Inscrição já confirmada com outra transação.',
+        });
+        return;
+      }
+      res.json({
+        ok: true,
+        alreadyConfirmed: true,
+        paymentStatus: 'paid',
+        paymentTransactionId: current.paymentTransactionId || null,
+      });
+      return;
+    }
+
+    const now = new Date().toISOString();
+    const txId =
+      incomingTxId ||
+      `WHK-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+
     existing[index] = {
       ...current,
       status: current.status === 'pending' ? 'approved' : current.status,
       paymentStatus: 'paid',
-      paymentConfirmedAt: current.paymentConfirmedAt || new Date().toISOString(),
-      paymentConfirmedBy: current.paymentConfirmedBy || 'Confirmação automática (Banco/PSP)',
+      paymentConfirmedAt: now,
+      paymentConfirmedBy: 'Confirmação automática (Banco/PSP)',
+      paymentTransactionId: txId,
+      paymentRejectedAt: undefined,
+      paymentRejectedBy: undefined,
+      paymentRejectionReason: undefined,
+      paymentHistory: appendPaymentHistory(current.paymentHistory, {
+        action: 'webhook_confirmed',
+        at: now,
+        actor: 'Integração Bancária (PSP)',
+        amountCents: reportedCents ?? current.paymentAmountCents,
+        transactionId: txId,
+        note: 'Pagamento confirmado automaticamente via webhook autenticado.',
+      }),
     };
     writeRegistrationsFile(existing);
-    res.json({ ok: true, paymentStatus: 'paid' });
+    res.json({
+      ok: true,
+      paymentStatus: 'paid',
+      paymentConfirmedAt: now,
+      paymentTransactionId: txId,
+    });
   });
 
   // Organizer-only registrations list (requires verified Bearer token)
@@ -1770,7 +2004,11 @@ async function startServer() {
       return;
     }
     const id = req.params.id;
-    const body = (req.body ?? {}) as Partial<ServerAthleteRegistration>;
+    const body = (req.body ?? {}) as Partial<ServerAthleteRegistration> & {
+      paymentAction?: 'confirm' | 'reject';
+      transactionId?: unknown;
+      rejectionReason?: unknown;
+    };
     const existing = readRegistrationsFile();
     const index = existing.findIndex((item) => item.id === id);
     if (index === -1) {
@@ -1778,46 +2016,143 @@ async function startServer() {
       return;
     }
     const current = existing[index];
+    const now = new Date().toISOString();
+
+    const nextGoals =
+      typeof body.goals === 'number' && Number.isFinite(body.goals) && body.goals >= 0
+        ? Math.floor(body.goals)
+        : current.goals;
+
+    // Dedicated reject action
+    if (body.paymentAction === 'reject') {
+      if (current.paymentStatus === 'paid') {
+        res.status(409).json({
+          error: 'Este pagamento já foi confirmado e não pode ser rejeitado.',
+        });
+        return;
+      }
+      const reason =
+        typeof body.rejectionReason === 'string'
+          ? body.rejectionReason.trim().slice(0, 160)
+          : '';
+      existing[index] = {
+        ...current,
+        goals: nextGoals,
+        paymentStatus: 'awaiting_payment',
+        paymentConfirmedAt: undefined,
+        paymentConfirmedBy: undefined,
+        paymentRejectedAt: now,
+        paymentRejectedBy: session.displayName,
+        paymentRejectionReason:
+          reason || 'Pagamento não localizado no extrato bancário.',
+        paymentHistory: appendPaymentHistory(current.paymentHistory, {
+          action: 'rejected',
+          at: now,
+          actor: session.displayName,
+          amountCents: current.paymentAmountCents,
+          note:
+            reason || 'Pagamento não localizado no extrato bancário.',
+        }),
+      };
+      writeRegistrationsFile(existing);
+      res.json({
+        ok: true,
+        registration: sanitizeRegistrationForAdmin(existing[index]),
+      });
+      return;
+    }
+
     const nextStatus =
       body.status === 'pending' ||
       body.status === 'approved' ||
       body.status === 'declined'
         ? body.status
         : current.status;
-    const nextGoals =
-      typeof body.goals === 'number' && Number.isFinite(body.goals) && body.goals >= 0
-        ? Math.floor(body.goals)
-        : current.goals;
+
+    const isConfirmAction =
+      body.paymentAction === 'confirm' || body.paymentStatus === 'paid';
+
+    if (isConfirmAction) {
+      const providedTxId = normalizeTransactionIdServer(
+        body.transactionId ?? body.paymentTransactionId,
+      );
+      if (providedTxId) {
+        const duplicateOwner = findDuplicateTransactionOwner(
+          existing,
+          providedTxId,
+          id,
+        );
+        if (duplicateOwner) {
+          res.status(409).json({
+            error: `O ID de transação "${providedTxId}" já está vinculado à inscrição de ${duplicateOwner.fullName} (${duplicateOwner.teamName}).`,
+          });
+          return;
+        }
+      }
+
+      const txId =
+        providedTxId ||
+        current.paymentTransactionId ||
+        generateUniqueManualTransactionId(existing);
+
+      // Final duplicate safety check
+      const collision = findDuplicateTransactionOwner(existing, txId, id);
+      if (collision) {
+        res.status(409).json({
+          error: `O ID de transação "${txId}" já está em uso em outra inscrição.`,
+        });
+        return;
+      }
+
+      const wasAlreadyPaid = current.paymentStatus === 'paid';
+      const promotedStatus =
+        body.status === undefined && nextStatus === 'pending'
+          ? 'approved'
+          : nextStatus;
+
+      existing[index] = {
+        ...current,
+        status: promotedStatus,
+        goals: nextGoals,
+        paymentStatus: 'paid',
+        paymentConfirmedAt: current.paymentConfirmedAt || now,
+        paymentConfirmedBy: current.paymentConfirmedBy || session.displayName,
+        paymentTransactionId: txId,
+        paymentRejectedAt: undefined,
+        paymentRejectedBy: undefined,
+        paymentRejectionReason: undefined,
+        paymentHistory: wasAlreadyPaid
+          ? current.paymentHistory
+          : appendPaymentHistory(current.paymentHistory, {
+              action: 'confirmed',
+              at: now,
+              actor: session.displayName,
+              amountCents: current.paymentAmountCents,
+              transactionId: txId,
+              note: providedTxId
+                ? 'Conferência manual concluída com ID da transação.'
+                : 'Conferência manual concluída no extrato bancário.',
+            }),
+      };
+      writeRegistrationsFile(existing);
+      res.json({
+        ok: true,
+        registration: sanitizeRegistrationForAdmin(existing[index]),
+      });
+      return;
+    }
+
     const nextPaymentStatus: PaymentStatusServer =
       body.paymentStatus === 'awaiting_payment' ||
-      body.paymentStatus === 'under_review' ||
-      body.paymentStatus === 'paid'
+      body.paymentStatus === 'under_review'
         ? body.paymentStatus
         : current.paymentStatus;
 
-    const paymentConfirmedAt =
-      nextPaymentStatus === 'paid'
-        ? current.paymentConfirmedAt || new Date().toISOString()
-        : undefined;
-    const paymentConfirmedBy =
-      nextPaymentStatus === 'paid'
-        ? current.paymentConfirmedBy || session.displayName
-        : undefined;
-
-    const promotedStatus =
-      nextPaymentStatus === 'paid' &&
-      body.status === undefined &&
-      nextStatus === 'pending'
-        ? 'approved'
-        : nextStatus;
-
     existing[index] = {
       ...current,
-      status: promotedStatus,
+      status: nextStatus,
       goals: nextGoals,
       paymentStatus: nextPaymentStatus,
-      paymentConfirmedAt,
-      paymentConfirmedBy,
     };
     writeRegistrationsFile(existing);
     res.json({

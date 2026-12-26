@@ -35,6 +35,22 @@ export interface PublicPaymentConfig {
   updatedBy?: string;
 }
 
+export type PaymentHistoryAction =
+  | 'notified'
+  | 'confirmed'
+  | 'rejected'
+  | 'webhook_confirmed';
+
+export interface PaymentHistoryEntry {
+  id: string;
+  action: PaymentHistoryAction;
+  at: string;
+  actor: string;
+  amountCents: number;
+  transactionId?: string;
+  note?: string;
+}
+
 export interface PaymentCheckoutSession {
   registrationId: string;
   paymentToken?: string;
@@ -44,6 +60,11 @@ export interface PaymentCheckoutSession {
   teamName: string;
   jerseyNumber: number;
   paymentStatus: PaymentStatus;
+  paymentNotifiedAt?: string;
+  paymentConfirmedAt?: string;
+  paymentTransactionId?: string;
+  paymentRejectedAt?: string;
+  paymentRejectionReason?: string;
   pixConfigured: boolean;
   pixPayload: string;
   qrSvg?: QrSvgData | null;
@@ -119,6 +140,11 @@ export interface AthleteRegistration {
   paymentNotifiedAt?: string;
   paymentConfirmedAt?: string;
   paymentConfirmedBy?: string;
+  paymentTransactionId?: string;
+  paymentRejectedAt?: string;
+  paymentRejectedBy?: string;
+  paymentRejectionReason?: string;
+  paymentHistory?: PaymentHistoryEntry[];
 }
 
 export interface Match {

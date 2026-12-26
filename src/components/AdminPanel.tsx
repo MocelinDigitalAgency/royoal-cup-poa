@@ -1,13 +1,17 @@
 import { useEffect, useMemo, useState, type ChangeEvent, type FormEvent } from 'react';
 import {
+  AlertCircle,
   Award,
   BarChart3,
   Building2,
   Calendar,
   Check,
+  CheckCircle2,
+  Clock,
   DollarSign,
   Download,
   FileText,
+  History,
   Lock,
   LogOut,
   Megaphone,
@@ -28,6 +32,7 @@ import type {
   MatchStage,
   MatchStatus,
   OfficialNotice,
+  PaymentHistoryAction,
   PaymentStatus,
   PublicPaymentConfig,
   RegistrationStatus,
@@ -77,11 +82,38 @@ interface AdminPanelProps {
 type AdminTab =
   | 'overview'
   | 'athletes'
+  | 'payments'
   | 'teams'
   | 'matches'
   | 'awards'
   | 'notices'
   | 'settings';
+
+type PaymentQueueSubTab =
+  | 'under_review'
+  | 'awaiting_payment'
+  | 'paid'
+  | 'history';
+
+const PAYMENT_HISTORY_LABEL: Record<PaymentHistoryAction, string> = {
+  notified: 'Pagamento informado',
+  confirmed: 'Pagamento confirmado',
+  rejected: 'Pagamento rejeitado',
+  webhook_confirmed: 'Confirmado via Banco/PSP',
+};
+
+function formatDateTimeBR(iso?: string | null): string {
+  if (!iso) return '—';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '—';
+  return date.toLocaleString('pt-BR', {
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
 
 const inputClass =
   'w-full rounded-md border border-gold-300 bg-ivory-100/60 px-3.5 py-2.5 text-sm text-obsidian-900 placeholder:text-gold-700/65 focus:border-gold-600 focus:bg-white focus:outline-none';
@@ -164,6 +196,13 @@ export function AdminPanel({
     updatedBy: '',
   });
   const [savingPayment, setSavingPayment] = useState(false);
+  const [paymentSubTab, setPaymentSubTab] =
+    useState<PaymentQueueSubTab>('under_review');
+  const [paymentSearch, setPaymentSearch] = useState('');
+  const [txIdDrafts, setTxIdDrafts] = useState<Record<string, string>>({});
+  const [rejectingId, setRejectingId] = useState<string | null>(null);
+  const [rejectReasonDraft, setRejectReasonDraft] = useState('');
+  const [busyPaymentId, setBusyPaymentId] = useState<string | null>(null);
   const [awardDrafts, setAwardDrafts] = useState<
     Record<string, { title: string; prizeDescription: string; recipientLabel: string }>
   >({});
@@ -615,6 +654,9 @@ export function AdminPanel({
     const active = db.registrations.filter((r) => r.status !== 'declined');
     const paid = active.filter((r) => r.paymentStatus === 'paid');
     const underReview = active.filter((r) => r.paymentStatus === 'under_review');
+    const awaiting = active.filter(
+      (r) => !r.paymentStatus || r.paymentStatus === 'awaiting_payment',
+    );
     const totalConfirmedCents = paid.reduce(
       (sum, item) => sum + (item.paymentAmountCents ?? 4000),
       0,
@@ -622,9 +664,119 @@ export function AdminPanel({
     return {
       paidCount: paid.length,
       underReviewCount: underReview.length,
+      awaitingCount: awaiting.length,
       totalConfirmedCents,
     };
   }, [db.registrations]);
+
+  const paymentQueues = useMemo(() => {
+    const q = normalizeText(paymentSearch);
+    const matchesSearch = (item: AthleteRegistration) => {
+      if (!q) return true;
+      return (
+        normalizeText(item.fullName).includes(q) ||
+        normalizeText(item.teamName).includes(q) ||
+        normalizeText(item.paymentTransactionId || '').includes(q) ||
+        normalizeText(item.paymentPayerName || '').includes(q) ||
+        normalizeText(item.paymentReceiptRef || '').includes(q)
+      );
+    };
+
+    const active = db.registrations.filter((r) => r.status !== 'declined');
+    const underReview = active
+      .filter((r) => r.paymentStatus === 'under_review')
+      .filter(matchesSearch)
+      .sort(
+        (a, b) =>
+          new Date(b.paymentNotifiedAt || b.createdAt).getTime() -
+          new Date(a.paymentNotifiedAt || a.createdAt).getTime(),
+      );
+    const awaiting = active
+      .filter((r) => !r.paymentStatus || r.paymentStatus === 'awaiting_payment')
+      .filter(matchesSearch)
+      .sort(
+        (a, b) =>
+          new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+      );
+    const paid = active
+      .filter((r) => r.paymentStatus === 'paid')
+      .filter(matchesSearch)
+      .sort(
+        (a, b) =>
+          new Date(b.paymentConfirmedAt || b.createdAt).getTime() -
+          new Date(a.paymentConfirmedAt || a.createdAt).getTime(),
+      );
+
+    const history = db.registrations
+      .flatMap((reg) => {
+        if (Array.isArray(reg.paymentHistory) && reg.paymentHistory.length > 0) {
+          return reg.paymentHistory.map((h) => ({
+            ...h,
+            registrationId: reg.id,
+            athleteName: reg.fullName,
+            teamName: reg.teamName,
+          }));
+        }
+        const synthetic: {
+          id: string;
+          action: PaymentHistoryAction;
+          at: string;
+          actor: string;
+          amountCents: number;
+          transactionId?: string;
+          note?: string;
+          registrationId: string;
+          athleteName: string;
+          teamName: string;
+        }[] = [];
+        if (reg.paymentConfirmedAt) {
+          synthetic.push({
+            id: `${reg.id}-confirmed`,
+            action: 'confirmed',
+            at: reg.paymentConfirmedAt,
+            actor: reg.paymentConfirmedBy || 'Organização',
+            amountCents: reg.paymentAmountCents ?? 4000,
+            transactionId: reg.paymentTransactionId,
+            note: 'Pagamento confirmado.',
+            registrationId: reg.id,
+            athleteName: reg.fullName,
+            teamName: reg.teamName,
+          });
+        }
+        if (reg.paymentNotifiedAt) {
+          synthetic.push({
+            id: `${reg.id}-notified`,
+            action: 'notified',
+            at: reg.paymentNotifiedAt,
+            actor: reg.paymentPayerName || reg.fullName,
+            amountCents: reg.paymentAmountCents ?? 4000,
+            note: [
+              reg.paymentPayerBank ? `Banco: ${reg.paymentPayerBank}` : '',
+              reg.paymentReceiptRef ? `Ref.: ${reg.paymentReceiptRef}` : '',
+            ]
+              .filter(Boolean)
+              .join(' · '),
+            registrationId: reg.id,
+            athleteName: reg.fullName,
+            teamName: reg.teamName,
+          });
+        }
+        return synthetic;
+      })
+      .filter((entry) => {
+        if (!q) return true;
+        return (
+          normalizeText(entry.athleteName).includes(q) ||
+          normalizeText(entry.teamName).includes(q) ||
+          normalizeText(entry.transactionId || '').includes(q) ||
+          normalizeText(entry.actor).includes(q) ||
+          normalizeText(entry.note || '').includes(q)
+        );
+      })
+      .sort((a, b) => new Date(b.at).getTime() - new Date(a.at).getTime());
+
+    return { underReview, awaiting, paid, history };
+  }, [db.registrations, paymentSearch]);
 
   const stats = useMemo(
     () => computeChampionshipStats(db.teams, db.registrations, db.matches),
@@ -657,7 +809,13 @@ export function AdminPanel({
 
   useEffect(() => {
     if (!open || !sessionToken) return;
-    if (activeTab !== 'overview' && activeTab !== 'athletes') return;
+    if (
+      activeTab !== 'overview' &&
+      activeTab !== 'athletes' &&
+      activeTab !== 'payments'
+    ) {
+      return;
+    }
 
     let cancelled = false;
 
@@ -665,6 +823,7 @@ export function AdminPanel({
       try {
         const res = await fetch('/api/admin/registrations', {
           headers: { Authorization: `Bearer ${sessionToken}` },
+          cache: 'no-store',
         });
         if (!res.ok || cancelled) return;
         const data = (await res.json()) as {
@@ -705,10 +864,16 @@ export function AdminPanel({
               existing.paymentStatus !== srv.paymentStatus ||
               existing.paymentNotifiedAt !== srv.paymentNotifiedAt ||
               existing.paymentConfirmedAt !== srv.paymentConfirmedAt ||
+              existing.paymentConfirmedBy !== srv.paymentConfirmedBy ||
+              existing.paymentTransactionId !== srv.paymentTransactionId ||
+              existing.paymentRejectedAt !== srv.paymentRejectedAt ||
+              existing.paymentRejectionReason !== srv.paymentRejectionReason ||
               existing.paymentPayerName !== srv.paymentPayerName ||
               existing.paymentReceiptRef !== srv.paymentReceiptRef ||
               existing.paymentPayerBank !== srv.paymentPayerBank ||
-              existing.paymentRef !== srv.paymentRef
+              existing.paymentRef !== srv.paymentRef ||
+              (existing.paymentHistory?.length ?? 0) !==
+                (srv.paymentHistory?.length ?? 0)
             ) {
               byId.set(srv.id, {
                 ...existing,
@@ -723,6 +888,11 @@ export function AdminPanel({
                 paymentNotifiedAt: srv.paymentNotifiedAt,
                 paymentConfirmedAt: srv.paymentConfirmedAt,
                 paymentConfirmedBy: srv.paymentConfirmedBy,
+                paymentTransactionId: srv.paymentTransactionId,
+                paymentRejectedAt: srv.paymentRejectedAt,
+                paymentRejectedBy: srv.paymentRejectedBy,
+                paymentRejectionReason: srv.paymentRejectionReason,
+                paymentHistory: srv.paymentHistory,
               });
               changed = true;
             }
@@ -757,9 +927,13 @@ export function AdminPanel({
     }
 
     void fetchServerRegistrations();
+    const interval = window.setInterval(() => {
+      void fetchServerRegistrations();
+    }, 8000);
 
     return () => {
       cancelled = true;
+      window.clearInterval(interval);
     };
   }, [open, sessionToken, activeTab, onUpdateDb]);
 
@@ -837,11 +1011,20 @@ export function AdminPanel({
       status?: RegistrationStatus;
       goals?: number;
       paymentStatus?: PaymentStatus;
+      paymentAction?: 'confirm' | 'reject';
+      transactionId?: string;
+      rejectionReason?: string;
     },
-  ) {
-    if (!sessionToken) return;
+  ): Promise<{
+    ok: boolean;
+    error?: string;
+    registration?: AthleteRegistration;
+  }> {
+    if (!sessionToken) {
+      return { ok: false, error: 'Sessão administrativa expirada.' };
+    }
     try {
-      await fetch(`/api/admin/registrations/${encodeURIComponent(id)}`, {
+      const res = await fetch(`/api/admin/registrations/${encodeURIComponent(id)}`, {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',
@@ -849,8 +1032,106 @@ export function AdminPanel({
         },
         body: JSON.stringify(payload),
       });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        registration?: AthleteRegistration;
+      };
+      if (!res.ok || !data.ok) {
+        return {
+          ok: false,
+          error: data.error || 'Não foi possível atualizar o registro no servidor.',
+        };
+      }
+      return { ok: true, registration: data.registration };
     } catch {
-      // Local-only manually added records or transient network error
+      return {
+        ok: false,
+        error: 'Erro de conexão com o servidor ao salvar pagamento.',
+      };
+    }
+  }
+
+  function applyServerRegistrationPatch(updated: AthleteRegistration) {
+    onUpdateDb((prev) => ({
+      ...prev,
+      registrations: prev.registrations.map((r) =>
+        r.id === updated.id
+          ? {
+              ...r,
+              status: updated.status,
+              goals: updated.goals,
+              paymentStatus: updated.paymentStatus,
+              paymentAmountCents: updated.paymentAmountCents,
+              paymentRef: updated.paymentRef,
+              paymentPayerName: updated.paymentPayerName,
+              paymentReceiptRef: updated.paymentReceiptRef,
+              paymentPayerBank: updated.paymentPayerBank,
+              paymentNotifiedAt: updated.paymentNotifiedAt,
+              paymentConfirmedAt: updated.paymentConfirmedAt,
+              paymentConfirmedBy: updated.paymentConfirmedBy,
+              paymentTransactionId: updated.paymentTransactionId,
+              paymentRejectedAt: updated.paymentRejectedAt,
+              paymentRejectedBy: updated.paymentRejectedBy,
+              paymentRejectionReason: updated.paymentRejectionReason,
+              paymentHistory: updated.paymentHistory,
+            }
+          : r,
+      ),
+    }));
+  }
+
+  async function handleConfirmPayment(item: AthleteRegistration) {
+    const draftTxId = (txIdDrafts[item.id] ?? '').trim();
+    setBusyPaymentId(item.id);
+    try {
+      const result = await syncServerAthleteUpdate(item.id, {
+        paymentAction: 'confirm',
+        transactionId: draftTxId || undefined,
+      });
+      if (!result.ok || !result.registration) {
+        showToast(
+          result.error || 'Erro ao confirmar pagamento no servidor.',
+        );
+        return;
+      }
+      applyServerRegistrationPatch(result.registration);
+      setTxIdDrafts((prev) => {
+        const next = { ...prev };
+        delete next[item.id];
+        return next;
+      });
+      setRejectingId((curr) => (curr === item.id ? null : curr));
+      showToast(
+        `Pagamento de ${item.fullName} confirmado! Status atualizado para "Pagamento confirmado".`,
+      );
+    } finally {
+      setBusyPaymentId(null);
+    }
+  }
+
+  async function handleRejectPayment(item: AthleteRegistration) {
+    const reason = rejectReasonDraft.trim();
+    setBusyPaymentId(item.id);
+    try {
+      const result = await syncServerAthleteUpdate(item.id, {
+        paymentAction: 'reject',
+        rejectionReason: reason || undefined,
+      });
+      if (!result.ok || !result.registration) {
+        showToast(
+          result.error || 'Erro ao rejeitar pagamento no servidor.',
+        );
+        return;
+      }
+      applyServerRegistrationPatch(result.registration);
+      setRejectingId(null);
+      setRejectReasonDraft('');
+      showToast(
+        `Pagamento de ${item.fullName} rejeitado e retornado para "Pendente".`,
+      );
+    } finally {
+      setBusyPaymentId(null);
     }
   }
 
@@ -1246,9 +1527,20 @@ export function AdminPanel({
     reader.readAsDataURL(file);
   }
 
-  const tabs: { id: AdminTab; label: string; icon: typeof Users }[] = [
+  const tabs: {
+    id: AdminTab;
+    label: string;
+    icon: typeof Users;
+    badge?: number;
+  }[] = [
     { id: 'overview', label: 'Visão Geral', icon: BarChart3 },
     { id: 'athletes', label: 'Atletas', icon: Users },
+    {
+      id: 'payments',
+      label: 'Pagamentos',
+      icon: DollarSign,
+      badge: paymentSummary.underReviewCount || undefined,
+    },
     { id: 'teams', label: 'Equipes', icon: Shield },
     { id: 'matches', label: 'Jogos e Placares', icon: Calendar },
     { id: 'awards', label: 'Premiações', icon: Award },
@@ -1317,6 +1609,11 @@ export function AdminPanel({
             >
               <Icon className="h-3.5 w-3.5" aria-hidden="true" />
               <span>{tab.label}</span>
+              {tab.badge ? (
+                <span className="ml-0.5 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-obsidian-950 px-1 font-mono text-[10px] font-bold text-gold-300">
+                  {tab.badge}
+                </span>
+              ) : null}
             </button>
           );
         })}
@@ -1745,33 +2042,16 @@ export function AdminPanel({
                                   {pStatus !== 'paid' && (
                                     <button
                                       type="button"
-                                      onClick={() => {
-                                        saveMutation(
-                                          (prev) => ({
-                                            ...prev,
-                                            registrations: prev.registrations.map((r) =>
-                                              r.id === item.id
-                                                ? {
-                                                    ...r,
-                                                    paymentStatus: 'paid',
-                                                    status:
-                                                      r.status === 'pending'
-                                                        ? 'approved'
-                                                        : r.status,
-                                                  }
-                                                : r,
-                                            ),
-                                          }),
-                                          `Pagamento de ${item.fullName} confirmado e inscrição concluída.`,
-                                        );
-                                        void syncServerAthleteUpdate(item.id, {
-                                          paymentStatus: 'paid',
-                                        });
-                                      }}
-                                      className="inline-flex cursor-pointer items-center gap-1 rounded border border-gold-500 bg-white px-2 py-0.5 text-[10px] font-bold text-gold-800 hover:bg-gold-400 hover:text-obsidian-950"
+                                      disabled={busyPaymentId === item.id}
+                                      onClick={() => void handleConfirmPayment(item)}
+                                      className="inline-flex cursor-pointer items-center gap-1 rounded border border-gold-500 bg-white px-2 py-0.5 text-[10px] font-bold text-gold-800 hover:bg-gold-400 hover:text-obsidian-950 disabled:opacity-55"
                                     >
                                       <DollarSign className="h-3 w-3" aria-hidden="true" />
-                                      <span>Confirmar pagamento</span>
+                                      <span>
+                                        {busyPaymentId === item.id
+                                          ? 'Confirmando...'
+                                          : 'Confirmar pagamento'}
+                                      </span>
                                     </button>
                                   )}
                                 </div>
@@ -1867,6 +2147,411 @@ export function AdminPanel({
                   </div>
                 )}
               </div>
+            </div>
+          )}
+
+          {activeTab === 'payments' && (
+            <div className="space-y-6">
+              <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+                {[
+                  {
+                    label: 'Pagamentos informados',
+                    value: paymentSummary.underReviewCount,
+                  },
+                  {
+                    label: 'Pagamentos pendentes',
+                    value: paymentSummary.awaitingCount,
+                  },
+                  {
+                    label: 'Pagamentos confirmados',
+                    value: paymentSummary.paidCount,
+                  },
+                  {
+                    label: 'Total confirmado',
+                    value: formatBRL(paymentSummary.totalConfirmedCents),
+                  },
+                ].map((kpi) => (
+                  <div key={kpi.label} className="royal-panel rounded-lg p-4">
+                    <p className="text-[11px] font-semibold text-gold-700">
+                      {kpi.label}
+                    </p>
+                    <p className="mt-2 font-mono text-2xl font-bold tabular-nums text-obsidian-950">
+                      {kpi.value}
+                    </p>
+                  </div>
+                ))}
+              </div>
+
+              <div className="royal-panel rounded-xl p-5 space-y-3">
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="flex flex-wrap gap-1.5">
+                    {(
+                      [
+                        {
+                          id: 'under_review',
+                          label: `Informados (${paymentQueues.underReview.length})`,
+                          icon: Clock,
+                        },
+                        {
+                          id: 'awaiting_payment',
+                          label: `Pendentes (${paymentQueues.awaiting.length})`,
+                          icon: AlertCircle,
+                        },
+                        {
+                          id: 'paid',
+                          label: `Confirmados (${paymentQueues.paid.length})`,
+                          icon: CheckCircle2,
+                        },
+                        {
+                          id: 'history',
+                          label: `Histórico (${paymentQueues.history.length})`,
+                          icon: History,
+                        },
+                      ] as {
+                        id: PaymentQueueSubTab;
+                        label: string;
+                        icon: typeof Clock;
+                      }[]
+                    ).map((sub) => {
+                      const SubIcon = sub.icon;
+                      const active = paymentSubTab === sub.id;
+                      return (
+                        <button
+                          key={sub.id}
+                          type="button"
+                          onClick={() => setPaymentSubTab(sub.id)}
+                          className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md px-3 py-2 text-xs font-semibold transition-colors ${
+                            active
+                              ? 'bg-obsidian-950 text-gold-300'
+                              : 'border border-gold-300 bg-white text-gold-800 hover:bg-ivory-200'
+                          }`}
+                        >
+                          <SubIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>{sub.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="relative w-full sm:w-72">
+                    <Search
+                      className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gold-600"
+                      aria-hidden="true"
+                    />
+                    <input
+                      type="text"
+                      value={paymentSearch}
+                      onChange={(e) => setPaymentSearch(e.target.value)}
+                      placeholder="Buscar atleta, equipe ou ID..."
+                      className="w-full rounded-md border border-gold-300 bg-white py-2 pl-9 pr-3 text-xs text-obsidian-900 placeholder:text-gold-700/65 focus:border-gold-600 focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                <p className="text-[11px] leading-relaxed text-gold-800">
+                  Confira o extrato real da conta PJ (Nubank) antes de clicar
+                  em <strong>Confirmar pagamento</strong>. O sistema impede IDs
+                  de transação duplicados entre atletas diferentes e registra
+                  tudo no histórico permanente.
+                </p>
+              </div>
+
+              {paymentSubTab === 'history' ? (
+                <div className="royal-panel overflow-hidden rounded-xl">
+                  {paymentQueues.history.length === 0 ? (
+                    <div className="p-8 text-center text-sm text-gold-700">
+                      Nenhum evento de pagamento registrado ainda.
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full min-w-[900px] text-left text-xs">
+                        <thead className="border-b border-gold-300/60 bg-ivory-100 text-gold-800">
+                          <tr>
+                            <th className="py-3 pl-5 pr-3">Data / horário</th>
+                            <th className="px-3 py-3">Evento</th>
+                            <th className="px-3 py-3">Atleta</th>
+                            <th className="px-3 py-3">Equipe</th>
+                            <th className="px-3 py-3 text-right">Valor</th>
+                            <th className="px-3 py-3">ID da transação</th>
+                            <th className="py-3 pl-3 pr-5">Responsável / Obs.</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-ivory-200">
+                          {paymentQueues.history.map((entry) => (
+                            <tr key={entry.id} className="hover:bg-ivory-100/70">
+                              <td className="py-3 pl-5 pr-3 font-mono text-[11px] text-obsidian-800 whitespace-nowrap">
+                                {formatDateTimeBR(entry.at)}
+                              </td>
+                              <td className="px-3 py-3 font-bold text-obsidian-950 whitespace-nowrap">
+                                {PAYMENT_HISTORY_LABEL[entry.action]}
+                              </td>
+                              <td className="px-3 py-3 font-semibold text-obsidian-900">
+                                {entry.athleteName}
+                              </td>
+                              <td className="px-3 py-3 text-obsidian-800">
+                                {entry.teamName}
+                              </td>
+                              <td className="px-3 py-3 text-right font-mono font-semibold text-obsidian-950">
+                                {formatBRL(entry.amountCents)}
+                              </td>
+                              <td className="px-3 py-3 font-mono text-[11px] text-gold-800">
+                                {entry.transactionId || '—'}
+                              </td>
+                              <td className="py-3 pl-3 pr-5 text-[11px] text-obsidian-800">
+                                <span className="font-semibold">
+                                  {entry.actor}
+                                </span>
+                                {entry.note ? ` · ${entry.note}` : ''}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="royal-panel overflow-hidden rounded-xl">
+                  {(() => {
+                    const rows =
+                      paymentSubTab === 'under_review'
+                        ? paymentQueues.underReview
+                        : paymentSubTab === 'awaiting_payment'
+                          ? paymentQueues.awaiting
+                          : paymentQueues.paid;
+                    if (rows.length === 0) {
+                      return (
+                        <div className="p-8 text-center text-sm text-gold-700">
+                          {paymentSubTab === 'under_review'
+                            ? 'Nenhum pagamento informado aguardando conferência.'
+                            : paymentSubTab === 'awaiting_payment'
+                              ? 'Nenhum pagamento pendente encontrado.'
+                              : 'Nenhum pagamento confirmado ainda.'}
+                        </div>
+                      );
+                    }
+                    return (
+                      <div className="divide-y divide-ivory-200">
+                        {rows.map((item) => {
+                          const pStatus = item.paymentStatus ?? 'awaiting_payment';
+                          const isBusy = busyPaymentId === item.id;
+                          const isRejectOpen = rejectingId === item.id;
+                          return (
+                            <div
+                              key={item.id}
+                              className="flex flex-col gap-4 p-5 lg:flex-row lg:items-center lg:justify-between hover:bg-ivory-100/50"
+                            >
+                              <div className="space-y-1.5 min-w-0">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <p className="font-display text-sm font-bold text-obsidian-950">
+                                    {item.fullName}
+                                  </p>
+                                  <span className="text-xs font-medium text-gold-800">
+                                    {item.teamName}
+                                  </span>
+                                  <span
+                                    className={`inline-flex items-center rounded px-2 py-0.5 text-[10px] font-bold uppercase tracking-[0.04em] ${
+                                      pStatus === 'paid'
+                                        ? 'bg-emerald-100 text-emerald-900'
+                                        : pStatus === 'under_review'
+                                          ? 'bg-gold-300/60 text-obsidian-950'
+                                          : 'bg-ivory-200 text-gold-800'
+                                    }`}
+                                  >
+                                    {PAYMENT_STATUS_LABEL[pStatus]}
+                                  </span>
+                                </div>
+
+                                <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-obsidian-800">
+                                  <span>
+                                    <strong className="text-obsidian-950">
+                                      Valor:
+                                    </strong>{' '}
+                                    <span className="font-mono font-semibold">
+                                      {formatBRL(item.paymentAmountCents ?? 4000)}
+                                    </span>
+                                  </span>
+                                  <span>
+                                    <strong className="text-obsidian-950">
+                                      Inscrição:
+                                    </strong>{' '}
+                                    {REG_STATUS_LABEL[item.status]}
+                                  </span>
+                                  {item.paymentNotifiedAt && (
+                                    <span>
+                                      <strong className="text-obsidian-950">
+                                        Informado em:
+                                      </strong>{' '}
+                                      {formatDateTimeBR(item.paymentNotifiedAt)}
+                                    </span>
+                                  )}
+                                  {item.paymentConfirmedAt && (
+                                    <span>
+                                      <strong className="text-obsidian-950">
+                                        Confirmado em:
+                                      </strong>{' '}
+                                      {formatDateTimeBR(item.paymentConfirmedAt)}
+                                    </span>
+                                  )}
+                                  {item.paymentTransactionId && (
+                                    <span>
+                                      <strong className="text-obsidian-950">
+                                        ID da transação:
+                                      </strong>{' '}
+                                      <span className="font-mono">
+                                        {item.paymentTransactionId}
+                                      </span>
+                                    </span>
+                                  )}
+                                </div>
+
+                                {(item.paymentPayerName ||
+                                  item.paymentPayerBank ||
+                                  item.paymentReceiptRef) && (
+                                  <p className="text-[11px] text-gold-800">
+                                    Dados informados:{' '}
+                                    {[
+                                      item.paymentPayerName
+                                        ? `Titular: ${item.paymentPayerName}`
+                                        : '',
+                                      item.paymentPayerBank
+                                        ? `Banco: ${item.paymentPayerBank}`
+                                        : '',
+                                      item.paymentReceiptRef
+                                        ? `Ref./E2E: ${item.paymentReceiptRef}`
+                                        : '',
+                                    ]
+                                      .filter(Boolean)
+                                      .join(' · ')}
+                                  </p>
+                                )}
+
+                                {item.paymentRejectedAt &&
+                                  pStatus !== 'paid' && (
+                                    <p className="text-[11px] font-medium text-amber-800">
+                                      Última rejeição (
+                                      {formatDateTimeBR(item.paymentRejectedAt)}
+                                      ):{' '}
+                                      {item.paymentRejectionReason ||
+                                        'Não localizado no extrato.'}
+                                    </p>
+                                  )}
+                              </div>
+
+                              {pStatus !== 'paid' ? (
+                                <div className="flex flex-col gap-2 shrink-0 lg:w-96">
+                                  <input
+                                    type="text"
+                                    maxLength={64}
+                                    value={txIdDrafts[item.id] ?? ''}
+                                    onChange={(e) =>
+                                      setTxIdDrafts((prev) => ({
+                                        ...prev,
+                                        [item.id]: e.target.value,
+                                      }))
+                                    }
+                                    placeholder="ID único da transação / E2E (opcional)"
+                                    className="w-full rounded-md border border-gold-300 bg-white px-3 py-1.5 font-mono text-[11px] text-obsidian-900 placeholder:text-gold-700/65 focus:border-gold-600 focus:outline-none"
+                                  />
+                                  <div className="flex flex-wrap gap-2">
+                                    <button
+                                      type="button"
+                                      disabled={isBusy}
+                                      onClick={() =>
+                                        void handleConfirmPayment(item)
+                                      }
+                                      className="inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-md bg-emerald-600 px-3 py-2 text-xs font-bold text-white transition-colors hover:bg-emerald-700 disabled:opacity-60"
+                                    >
+                                      <CheckCircle2
+                                        className="h-3.5 w-3.5"
+                                        aria-hidden="true"
+                                      />
+                                      <span>
+                                        {isBusy
+                                          ? 'Processando...'
+                                          : 'Confirmar pagamento'}
+                                      </span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={isBusy}
+                                      onClick={() => {
+                                        if (isRejectOpen) {
+                                          setRejectingId(null);
+                                          setRejectReasonDraft('');
+                                        } else {
+                                          setRejectingId(item.id);
+                                          setRejectReasonDraft('');
+                                        }
+                                      }}
+                                      className="inline-flex cursor-pointer items-center justify-center gap-1.5 rounded-md border border-amber-500 bg-white px-3 py-2 text-xs font-bold text-amber-800 hover:bg-amber-50 disabled:opacity-60"
+                                    >
+                                      <X
+                                        className="h-3.5 w-3.5"
+                                        aria-hidden="true"
+                                      />
+                                      <span>Rejeitar pagamento</span>
+                                    </button>
+                                  </div>
+
+                                  {isRejectOpen && (
+                                    <div className="space-y-2 rounded-md border border-amber-300 bg-amber-50/70 p-2.5">
+                                      <input
+                                        type="text"
+                                        maxLength={160}
+                                        value={rejectReasonDraft}
+                                        onChange={(e) =>
+                                          setRejectReasonDraft(e.target.value)
+                                        }
+                                        placeholder="Motivo (opcional): ex. valor não encontrado no extrato"
+                                        className="w-full rounded border border-amber-400 bg-white px-2.5 py-1.5 text-[11px] text-obsidian-900 focus:outline-none"
+                                      />
+                                      <div className="flex justify-end gap-2">
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setRejectingId(null);
+                                            setRejectReasonDraft('');
+                                          }}
+                                          className="cursor-pointer px-2.5 py-1 text-[11px] font-semibold text-obsidian-800 hover:underline"
+                                        >
+                                          Cancelar
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={isBusy}
+                                          onClick={() =>
+                                            void handleRejectPayment(item)
+                                          }
+                                          className="cursor-pointer rounded bg-amber-600 px-3 py-1 text-[11px] font-bold text-white hover:bg-amber-700 disabled:opacity-60"
+                                        >
+                                          Confirmar rejeição
+                                        </button>
+                                      </div>
+                                    </div>
+                                  )}
+                                </div>
+                              ) : (
+                                <div className="shrink-0 text-right text-[11px] text-emerald-800 space-y-0.5">
+                                  <p className="font-bold">
+                                    Confirmado por{' '}
+                                    {item.paymentConfirmedBy || 'Organização'}
+                                  </p>
+                                  {item.paymentTransactionId && (
+                                    <p className="font-mono text-emerald-900">
+                                      {item.paymentTransactionId}
+                                    </p>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    );
+                  })()}
+                </div>
+              )}
             </div>
           )}
 

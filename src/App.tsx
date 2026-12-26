@@ -220,16 +220,78 @@ export default function App() {
   }, [safePushUrl]);
 
   const handlePaymentStatusUpdated = useCallback(
-    (registrationId: string, nextStatus: PaymentStatus) => {
+    (
+      registrationId: string,
+      nextStatus: PaymentStatus,
+      meta?: {
+        paymentConfirmedAt?: string | null;
+        paymentTransactionId?: string | null;
+        paymentNotifiedAt?: string | null;
+        paymentRejectedAt?: string | null;
+        paymentRejectionReason?: string | null;
+      },
+    ) => {
       setPaymentSession((prev) =>
         prev && prev.registrationId === registrationId
-          ? { ...prev, paymentStatus: nextStatus }
+          ? {
+              ...prev,
+              paymentStatus: nextStatus,
+              paymentConfirmedAt:
+                meta?.paymentConfirmedAt !== undefined
+                  ? meta.paymentConfirmedAt || undefined
+                  : prev.paymentConfirmedAt,
+              paymentTransactionId:
+                meta?.paymentTransactionId !== undefined
+                  ? meta.paymentTransactionId || undefined
+                  : prev.paymentTransactionId,
+              paymentNotifiedAt:
+                meta?.paymentNotifiedAt !== undefined
+                  ? meta.paymentNotifiedAt || undefined
+                  : prev.paymentNotifiedAt,
+              paymentRejectedAt:
+                meta?.paymentRejectedAt !== undefined
+                  ? meta.paymentRejectedAt || undefined
+                  : prev.paymentRejectedAt,
+              paymentRejectionReason:
+                meta?.paymentRejectionReason !== undefined
+                  ? meta.paymentRejectionReason || undefined
+                  : prev.paymentRejectionReason,
+            }
           : prev,
       );
       updateDb((prev) => ({
         ...prev,
         registrations: prev.registrations.map((r) =>
-          r.id === registrationId ? { ...r, paymentStatus: nextStatus } : r,
+          r.id === registrationId
+            ? {
+                ...r,
+                paymentStatus: nextStatus,
+                status:
+                  nextStatus === 'paid' && r.status === 'pending'
+                    ? 'approved'
+                    : r.status,
+                paymentConfirmedAt:
+                  meta?.paymentConfirmedAt !== undefined
+                    ? meta.paymentConfirmedAt || undefined
+                    : r.paymentConfirmedAt,
+                paymentTransactionId:
+                  meta?.paymentTransactionId !== undefined
+                    ? meta.paymentTransactionId || undefined
+                    : r.paymentTransactionId,
+                paymentNotifiedAt:
+                  meta?.paymentNotifiedAt !== undefined
+                    ? meta.paymentNotifiedAt || undefined
+                    : r.paymentNotifiedAt,
+                paymentRejectedAt:
+                  meta?.paymentRejectedAt !== undefined
+                    ? meta.paymentRejectedAt || undefined
+                    : r.paymentRejectedAt,
+                paymentRejectionReason:
+                  meta?.paymentRejectionReason !== undefined
+                    ? meta.paymentRejectionReason || undefined
+                    : r.paymentRejectionReason,
+              }
+            : r,
         ),
       }));
     },

@@ -22,7 +22,6 @@ import type {
 } from '../types';
 import {
   formatBRL,
-  isValidPixKeyValue,
   PAYMENT_STATUS_LABEL,
   PUBLIC_PIX_DEFAULTS,
   validatePixBrCode,
@@ -30,17 +29,42 @@ import {
 import { isSafeHttpUrl } from '../lib/validation';
 import { RoyalLogo } from './RoyalLogo';
 
+interface PaymentStatusMeta {
+  paymentConfirmedAt?: string | null;
+  paymentTransactionId?: string | null;
+  paymentNotifiedAt?: string | null;
+  paymentRejectedAt?: string | null;
+  paymentRejectionReason?: string | null;
+}
+
 interface PaymentPageProps {
   open: boolean;
   session: PaymentCheckoutSession | null;
   publicConfig: PublicPaymentConfig | null;
   onSessionChange: (next: PaymentCheckoutSession | null) => void;
-  onStatusUpdated: (registrationId: string, nextStatus: PaymentStatus) => void;
+  onStatusUpdated: (
+    registrationId: string,
+    nextStatus: PaymentStatus,
+    meta?: PaymentStatusMeta,
+  ) => void;
   onBackToSite: () => void;
   onGoToRegistration: () => void;
 }
 
 const QR_REFRESH_SECONDS = 300; // 5 minutes
+
+function formatDateTimeBR(iso?: string | null): string {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleString('pt-BR', {
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
 
 function formatCountdown(totalSeconds: number): string {
   const safe = Math.max(0, Math.floor(totalSeconds));
@@ -320,7 +344,7 @@ export function PaymentPage({
     setPayerBank('');
   }, [session?.registrationId, session?.paymentStatus]);
 
-  // Live status check every 6 seconds while waiting for bank/organizer confirmation
+  // Live status check every 4 seconds while waiting for bank/organizer confirmation
   useEffect(() => {
     if (!open || !session?.registrationId || paymentStatus === 'paid') return;
 
@@ -340,14 +364,33 @@ export function PaymentPage({
         const data = (await res.json()) as {
           ok?: boolean;
           paymentStatus?: PaymentStatus;
+          paymentNotifiedAt?: string | null;
+          paymentConfirmedAt?: string | null;
+          paymentTransactionId?: string | null;
+          paymentRejectedAt?: string | null;
+          paymentRejectionReason?: string | null;
         };
-        if (
-          !cancelled &&
-          data.ok &&
-          data.paymentStatus &&
-          data.paymentStatus !== session.paymentStatus
-        ) {
-          onStatusUpdated(session.registrationId, data.paymentStatus);
+        if (cancelled || !data.ok || !data.paymentStatus) return;
+
+        const changed =
+          data.paymentStatus !== session.paymentStatus ||
+          (data.paymentConfirmedAt || undefined) !== session.paymentConfirmedAt ||
+          (data.paymentTransactionId || undefined) !== session.paymentTransactionId ||
+          (data.paymentRejectedAt || undefined) !== session.paymentRejectedAt ||
+          (data.paymentRejectionReason || undefined) !==
+            session.paymentRejectionReason;
+
+        if (changed) {
+          if (data.paymentStatus === 'awaiting_payment') {
+            setNotifySuccess(false);
+          }
+          onStatusUpdated(session.registrationId, data.paymentStatus, {
+            paymentNotifiedAt: data.paymentNotifiedAt ?? null,
+            paymentConfirmedAt: data.paymentConfirmedAt ?? null,
+            paymentTransactionId: data.paymentTransactionId ?? null,
+            paymentRejectedAt: data.paymentRejectedAt ?? null,
+            paymentRejectionReason: data.paymentRejectionReason ?? null,
+          });
         }
       } catch {
         // Ignore transient network errors and retry on next poll
@@ -357,7 +400,7 @@ export function PaymentPage({
     void checkStatus();
     const interval = window.setInterval(() => {
       void checkStatus();
-    }, 6000);
+    }, 4000);
 
     return () => {
       cancelled = true;
@@ -433,16 +476,10 @@ export function PaymentPage({
     if (!session || !session.paymentToken) return;
 
     const cleanPayer = payerName.trim();
-    const cleanPixKey = receiptRef.trim();
+    const cleanRef = receiptRef.trim();
     const cleanBank = payerBank.trim();
     if (cleanPayer.length < 3) {
       setNotifyError('Informe o nome do titular que efetuou o Pix.');
-      return;
-    }
-    if (!isValidPixKeyValue(cleanPixKey)) {
-      setNotifyError(
-        'Não escreva "chave selecionada" ou o tipo da chave. Digite a própria chave Pix utilizada (CPF, CNPJ, e-mail, celular com DDD ou chave aleatória UUID).',
-      );
       return;
     }
     if (cleanBank.length < 2) {
@@ -461,7 +498,7 @@ export function PaymentPage({
           body: JSON.stringify({
             paymentToken: session.paymentToken,
             payerName: cleanPayer,
-            receiptRef: cleanPixKey,
+            receiptRef: cleanRef,
             payerBank: cleanBank,
           }),
         },
@@ -469,6 +506,9 @@ export function PaymentPage({
       const data = (await response.json()) as {
         ok?: boolean;
         paymentStatus?: PaymentStatus;
+        paymentNotifiedAt?: string | null;
+        paymentConfirmedAt?: string | null;
+        paymentTransactionId?: string | null;
         error?: string;
       };
       if (!response.ok || !data.ok) {
@@ -477,10 +517,17 @@ export function PaymentPage({
         );
         return;
       }
-      setNotifySuccess(true);
+      setNotifySuccess(data.paymentStatus !== 'paid');
       onStatusUpdated(
         session.registrationId,
         data.paymentStatus ?? 'under_review',
+        {
+          paymentNotifiedAt: data.paymentNotifiedAt ?? null,
+          paymentConfirmedAt: data.paymentConfirmedAt ?? null,
+          paymentTransactionId: data.paymentTransactionId ?? null,
+          paymentRejectedAt: null,
+          paymentRejectionReason: null,
+        },
       );
     } catch {
       setNotifyError('Erro de conexão ao enviar aviso. Tente novamente.');
@@ -1051,40 +1098,80 @@ export function PaymentPage({
                 <div
                   role="status"
                   aria-live="polite"
-                  className="rounded-xl border-2 border-gold-500 bg-ivory-200/80 p-5 space-y-2.5"
+                  className="rounded-xl border-2 border-emerald-500 bg-emerald-50 p-5 space-y-3"
                 >
-                  <p className="flex items-start gap-2 text-sm font-bold text-obsidian-950">
-                    <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-gold-700" aria-hidden="true" />
-                    <span>
-                      Pagamento realizado e inscrição concluída com sucesso!
-                    </span>
-                  </p>
-                  <p className="text-xs leading-relaxed text-obsidian-800">
-                    O crédito de{' '}
-                    <strong className="font-mono text-obsidian-950">
-                      {formatBRL(amountCents)}
-                    </strong>{' '}
-                    foi confirmado na conta PJ do {bankName} e a participação de{' '}
-                    <strong className="text-obsidian-950">
-                      {session.athleteName}
-                    </strong>{' '}
-                    pela equipe{' '}
-                    <strong className="text-obsidian-950">
-                      {session.teamName}
-                    </strong>{' '}
-                    está oficialmente concluída.
-                  </p>
+                  <div className="flex items-start gap-2.5">
+                    <CheckCircle2
+                      className="mt-0.5 h-6 w-6 shrink-0 text-emerald-600"
+                      aria-hidden="true"
+                    />
+                    <div className="space-y-2 text-emerald-950">
+                      <p className="font-display text-base font-bold leading-snug text-emerald-900">
+                        Pagamento realizado com sucesso!
+                      </p>
+                      <p className="text-xs leading-relaxed text-emerald-900">
+                        Seu pagamento de R$ 40,00 foi confirmado e sua inscrição
+                        na Royal Cup POA está oficialmente concluída.
+                      </p>
+                      <p className="text-xs font-bold text-emerald-800">
+                        Nos vemos em campo!
+                      </p>
+                    </div>
+                  </div>
+                  <div className="border-t border-emerald-200 pt-3 text-[11px] leading-relaxed text-emerald-900 space-y-1">
+                    <p>
+                      <strong className="text-emerald-950">Atleta:</strong>{' '}
+                      {session.athleteName} · {session.teamName}
+                    </p>
+                    <p>
+                      <strong className="text-emerald-950">Status:</strong>{' '}
+                      {PAYMENT_STATUS_LABEL.paid}
+                    </p>
+                    {session.paymentConfirmedAt && (
+                      <p>
+                        <strong className="text-emerald-950">
+                          Confirmado em:
+                        </strong>{' '}
+                        {formatDateTimeBR(session.paymentConfirmedAt)}
+                      </p>
+                    )}
+                    {session.paymentTransactionId && (
+                      <p>
+                        <strong className="text-emerald-950">
+                          ID da transação:
+                        </strong>{' '}
+                        <span className="font-mono">
+                          {session.paymentTransactionId}
+                        </span>
+                      </p>
+                    )}
+                  </div>
                 </div>
               ) : session?.paymentToken && !notifySuccess ? (
                 <form onSubmit={handleNotifyPayment} className="space-y-4">
                   <p className="text-xs leading-relaxed text-obsidian-800">
-                    Não há confirmação automática. Após realizar o Pix de{' '}
+                    Após realizar o Pix de{' '}
                     <strong className="font-mono text-obsidian-950">
                       {formatBRL(amountCents)}
                     </strong>{' '}
-                    para a conta PJ do {bankName}, avise a organização abaixo
-                    para agilizar a conferência bancária.
+                    para a conta PJ do {bankName}, informe abaixo para acelerar
+                    a conferência pela organização.
                   </p>
+
+                  {session.paymentRejectedAt && paymentStatus === 'awaiting_payment' && (
+                    <div
+                      role="alert"
+                      className="rounded-md border border-amber-500 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950 space-y-1"
+                    >
+                      <p className="font-bold">
+                        Aviso anterior não localizado no extrato
+                      </p>
+                      <p className="leading-snug text-amber-900">
+                        {session.paymentRejectionReason ||
+                          'Não foi possível confirmar o pagamento anterior. Confira os dados e envie novamente.'}
+                      </p>
+                    </div>
+                  )}
 
                   {notifyError && (
                     <p
@@ -1119,14 +1206,13 @@ export function PaymentPage({
                       htmlFor="receipt-ref"
                       className="block text-[11px] font-bold tracking-[0.05em] text-gold-800"
                     >
-                      Chave Pix utilizada (digite a própria chave) *
+                      ID da transação / E2E ou observação (opcional)
                     </label>
                     <input
                       id="receipt-ref"
                       type="text"
-                      required
                       maxLength={80}
-                      placeholder="Ex.: 123.456.789-00, seu@email.com ou (51) 99999-9999"
+                      placeholder="Ex.: E182361202026... (se aparecer no comprovante)"
                       value={receiptRef}
                       onChange={(e) => {
                         setReceiptRef(e.target.value);
@@ -1135,9 +1221,8 @@ export function PaymentPage({
                       className={inputClass}
                     />
                     <p className="mt-1 text-[11px] leading-snug text-gold-700">
-                      Insira exatamente a chave usada (CPF, CNPJ, e-mail, celular
-                      com DDD ou chave aleatória UUID). Não escreva "chave
-                      selecionada".
+                      Não é necessário informar sua chave Pix pessoal. Se quiser,
+                      informe apenas o código E2E/ID do comprovante.
                     </p>
                   </div>
 
@@ -1182,15 +1267,17 @@ export function PaymentPage({
                     Aguardando conferência bancária
                   </p>
                   <p className="text-xs leading-relaxed text-obsidian-800">
-                    Seu aviso foi registrado. Assim que o valor de{' '}
+                    Seu aviso foi registrado. Assim que o pagamento de{' '}
                     <strong className="font-mono text-obsidian-950">
                       {formatBRL(amountCents)}
                     </strong>{' '}
-                    for confirmado na conta PJ do {bankName}, esta tela exibirá
-                    automaticamente{' '}
+                    for confirmado na conta PJ do {bankName} pela organização
+                    (ou via integração bancária autorizada), esta tela será
+                    atualizada automaticamente para{' '}
                     <strong className="text-obsidian-950">
-                      "Pagamento realizado e inscrição concluída com sucesso!"
+                      "Pagamento confirmado"
                     </strong>
+                    .
                   </p>
                   <p className="pt-1 text-[11px] font-medium text-gold-700">
                     Verificando atualização automaticamente em tempo real...
@@ -1215,11 +1302,14 @@ export function PaymentPage({
                       vinculada ao CNPJ oficial.
                     </li>
                     <li>
-                      Os administradores conferem o extrato bancário e alteram
-                      seu status de{' '}
+                      Assim que o recebimento for confirmado, seu status muda
+                      automaticamente de{' '}
                       <strong className="text-obsidian-950">Pendente</strong>{' '}
                       para{' '}
-                      <strong className="text-obsidian-950">Confirmado</strong>.
+                      <strong className="text-obsidian-950">
+                        Pagamento confirmado
+                      </strong>{' '}
+                      nesta mesma tela.
                     </li>
                   </ol>
                 </div>

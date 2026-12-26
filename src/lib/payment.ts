@@ -186,5 +186,5 @@ export function isValidPixKeyValue(raw: string): boolean {
 export const PAYMENT_STATUS_LABEL: Record<PaymentStatus, string> = {
   awaiting_payment: 'Pendente',
   under_review: 'Aguardando conferência',
-  paid: 'Confirmado',
+  paid: 'Pagamento confirmado',
 };
