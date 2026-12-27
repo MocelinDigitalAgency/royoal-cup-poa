@@ -9,6 +9,9 @@ import type {
 import { getTeamInitials, normalizeText } from './validation';
 
 const STORAGE_KEY = 'royal_cup_poa_db_v1';
+export const DEFAULT_OFFICIAL_WHATSAPP = '(51) 98026-9868';
+export const DEFAULT_OFFICIAL_EMAIL = 'royalcupoa@gmail.com';
+export const DEFAULT_OFFICIAL_INSTAGRAM = 'https://www.instagram.com/royalcup.poa/';
 
 export function generateId(prefix: string): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -69,9 +72,9 @@ export function createInitialSettings(): TournamentSettings {
     editionLabel: 'Edição Oficial · Porto Alegre – RS',
     locationCity: 'Porto Alegre – RS',
     locationVenue: '',
-    whatsappNumber: '',
-    instagramHandle: '',
-    contactEmail: '',
+    whatsappNumber: DEFAULT_OFFICIAL_WHATSAPP,
+    instagramHandle: DEFAULT_OFFICIAL_INSTAGRAM,
+    contactEmail: DEFAULT_OFFICIAL_EMAIL,
     regulationTitle: 'Regulamento Oficial Royal Cup POA',
     regulationUpdatedAt: '',
     regulationSummary:
@@ -106,6 +109,12 @@ export function loadDatabase(): RoyalCupDatabase {
       settings: {
         ...empty.settings,
         ...(parsed.settings ?? {}),
+        whatsappNumber:
+          parsed.settings?.whatsappNumber?.trim() || DEFAULT_OFFICIAL_WHATSAPP,
+        instagramHandle:
+          parsed.settings?.instagramHandle?.trim() || DEFAULT_OFFICIAL_INSTAGRAM,
+        contactEmail:
+          parsed.settings?.contactEmail?.trim() || DEFAULT_OFFICIAL_EMAIL,
         regulationArticles: Array.isArray(parsed.settings?.regulationArticles)
           ? parsed.settings.regulationArticles
           : [],

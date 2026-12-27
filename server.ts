@@ -1260,7 +1260,15 @@ async function startServer() {
   app.get('/api/settings', async (_req: Request, res: Response) => {
     try {
       res.setHeader('Cache-Control', 'no-store');
-      const settings = await storage.readSiteSettings();
+      const stored = await storage.readSiteSettings();
+      const settings: Partial<ServerSiteSettings> = {
+        ...stored,
+        whatsappNumber: stored.whatsappNumber?.trim() || '(51) 98026-9868',
+        instagramHandle:
+          stored.instagramHandle?.trim() ||
+          'https://www.instagram.com/royalcup.poa/',
+        contactEmail: stored.contactEmail?.trim() || 'royalcupoa@gmail.com',
+      };
       res.json({ ok: true, settings });
     } catch (err) {
       handleStorageError(err, res);

@@ -9,6 +9,9 @@ import type {
   RoyalCupDatabase,
 } from './types';
 import {
+  DEFAULT_OFFICIAL_EMAIL,
+  DEFAULT_OFFICIAL_INSTAGRAM,
+  DEFAULT_OFFICIAL_WHATSAPP,
   ensureTeamForRegistration,
   loadDatabase,
   saveDatabase,
@@ -134,6 +137,18 @@ export default function App() {
         settings: {
           ...dbRef.current.settings,
           ...nextServer,
+          whatsappNumber:
+            nextServer.whatsappNumber?.trim() ||
+            dbRef.current.settings.whatsappNumber?.trim() ||
+            DEFAULT_OFFICIAL_WHATSAPP,
+          instagramHandle:
+            nextServer.instagramHandle?.trim() ||
+            dbRef.current.settings.instagramHandle?.trim() ||
+            DEFAULT_OFFICIAL_INSTAGRAM,
+          contactEmail:
+            nextServer.contactEmail?.trim() ||
+            dbRef.current.settings.contactEmail?.trim() ||
+            DEFAULT_OFFICIAL_EMAIL,
           regulationArticles: Array.isArray(nextServer.regulationArticles)
             ? nextServer.regulationArticles
             : dbRef.current.settings.regulationArticles,
@@ -859,6 +874,9 @@ export default function App() {
       </main>
 
       <Footer
+        whatsappNumber={db.settings.whatsappNumber}
+        instagramHandle={db.settings.instagramHandle}
+        contactEmail={db.settings.contactEmail}
         onSecretAdminTrigger={handleSecretAdminTrigger}
         onOpenPrivacy={() => setPrivacyOpen(true)}
       />

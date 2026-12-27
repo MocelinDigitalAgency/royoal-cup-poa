@@ -27,7 +27,13 @@ export function ContactSection({ settings }: ContactSectionProps) {
       : `https://instagram.com/${rawInsta.replace(/^@/, '')}`
     : '';
 
-  const hasEmail = settings.contactEmail.trim().length > 0;
+  const cleanEmail = settings.contactEmail.trim();
+  const hasEmail = cleanEmail.length > 0;
+  const mailtoUrl = hasEmail
+    ? `mailto:${cleanEmail}?subject=${encodeURIComponent(
+        'Informações — Royal Cup POA',
+      )}`
+    : '';
 
   return (
     <section
@@ -53,7 +59,7 @@ export function ContactSection({ settings }: ContactSectionProps) {
           </p>
         </div>
 
-        <div className="mt-12 grid grid-cols-1 gap-6 md:grid-cols-3">
+        <div className="mt-12 grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-4">
           <div className="royal-panel flex flex-col justify-between rounded-xl p-7">
             <div>
               <MessageCircle
@@ -77,6 +83,30 @@ export function ContactSection({ settings }: ContactSectionProps) {
                 className="gold-metallic-btn mt-6 inline-flex items-center justify-center rounded-md px-5 py-3 text-xs font-bold tracking-[0.06em]"
               >
                 Iniciar conversa no WhatsApp
+              </a>
+            ) : (
+              <p className="mt-6 text-xs text-gold-700">Canal oficial</p>
+            )}
+          </div>
+
+          <div className="royal-panel flex flex-col justify-between rounded-xl p-7">
+            <div>
+              <Mail className="h-6 w-6 text-gold-600" aria-hidden="true" />
+              <h3 className="mt-4 font-display text-lg font-bold text-obsidian-900">
+                Gmail
+              </h3>
+              <p className="mt-2 break-all text-sm text-obsidian-800">
+                {hasEmail
+                  ? `E-mail oficial: ${cleanEmail}`
+                  : 'E-mail oficial a ser publicado em breve pela organização.'}
+              </p>
+            </div>
+            {hasEmail ? (
+              <a
+                href={mailtoUrl}
+                className="gold-metallic-btn mt-6 inline-flex items-center justify-center rounded-md px-5 py-3 text-xs font-bold tracking-[0.06em]"
+              >
+                Enviar mensagem pelo Gmail
               </a>
             ) : (
               <p className="mt-6 text-xs text-gold-700">Canal oficial</p>
@@ -125,17 +155,7 @@ export function ContactSection({ settings }: ContactSectionProps) {
               </p>
             </div>
 
-            {hasEmail ? (
-              <a
-                href={`mailto:${settings.contactEmail}`}
-                className="mt-6 inline-flex items-center gap-2 text-xs font-semibold text-gold-800 underline decoration-gold-400 underline-offset-4 hover:text-obsidian-950"
-              >
-                <Mail className="h-3.5 w-3.5" aria-hidden="true" />
-                <span className="truncate">{settings.contactEmail}</span>
-              </a>
-            ) : (
-              <p className="mt-6 text-xs text-gold-700">Porto Alegre – RS</p>
-            )}
+            <p className="mt-6 text-xs text-gold-700">Porto Alegre – RS</p>
           </div>
         </div>
       </div>
