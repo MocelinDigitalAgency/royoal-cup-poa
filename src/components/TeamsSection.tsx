@@ -3,7 +3,7 @@ import { Search, Shield, Users, X } from 'lucide-react';
 import type { AthleteRegistration, Team, TeamStatus } from '../types';
 import { computeTeamAthleteCounts } from '../lib/compute';
 import { TEAM_STATUS_LABEL } from '../lib/storage';
-import { isSafeHttpUrl, normalizeText } from '../lib/validation';
+import { isSafeTeamImageSrc, normalizeText } from '../lib/validation';
 
 interface TeamsSectionProps {
   teams: Team[];
@@ -163,10 +163,11 @@ export function TeamsSection({ teams, registrations }: TeamsSectionProps) {
           <div className="mt-12 grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3">
             {visibleTeams.map((team) => {
               const count = athleteCounts.get(team.id) ?? 0;
+              const crestKey = `${team.id}:${team.crestImageUrl}`;
               const hasValidImage =
                 Boolean(team.crestImageUrl) &&
-                isSafeHttpUrl(team.crestImageUrl) &&
-                !brokenCrests[team.id];
+                isSafeTeamImageSrc(team.crestImageUrl) &&
+                !brokenCrests[crestKey];
 
               return (
                 <article
@@ -180,7 +181,7 @@ export function TeamsSection({ teams, registrations }: TeamsSectionProps) {
                         alt={`Escudo da equipe ${team.name}`}
                         referrerPolicy="no-referrer"
                         onError={() =>
-                          setBrokenCrests((prev) => ({ ...prev, [team.id]: true }))
+                          setBrokenCrests((prev) => ({ ...prev, [crestKey]: true }))
                         }
                         className="h-full w-full object-cover"
                       />

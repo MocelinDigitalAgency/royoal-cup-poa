@@ -13,6 +13,7 @@ import {
   Eye,
   FileText,
   History,
+  ImagePlus,
   Link2,
   Lock,
   LogOut,
@@ -68,6 +69,7 @@ import {
   formatPhoneBR,
   getTeamInitials,
   isSafeHttpUrl,
+  isSafeTeamImageSrc,
   normalizeText,
   validateAthleteRegistration,
 } from '../lib/validation';
@@ -165,6 +167,8 @@ export function AdminPanel({
     status: 'confirmed' as TeamStatus,
     crestImageUrl: '',
   });
+  const [teamLogoError, setTeamLogoError] = useState('');
+  const [teamLogoFileName, setTeamLogoFileName] = useState('');
 
   const [editingMatchId, setEditingMatchId] = useState<string | null>(null);
   const [matchForm, setMatchForm] = useState({
@@ -1629,21 +1633,115 @@ export function AdminPanel({
     });
   }
 
+  function handleTeamLogoFileChange(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+
+    const allowedTypes = new Set(['image/png', 'image/jpeg', 'image/webp']);
+    if (!allowedTypes.has(file.type)) {
+      setTeamLogoError('Envie uma imagem PNG, JPG ou WEBP.');
+      return;
+    }
+
+    if (file.size > 5 * 1024 * 1024) {
+      setTeamLogoError('A imagem do logo deve ter no máximo 5 MB.');
+      return;
+    }
+
+    setTeamLogoError('');
+    const reader = new FileReader();
+    reader.onload = () => {
+      const rawDataUrl = typeof reader.result === 'string' ? reader.result : '';
+      if (!rawDataUrl) {
+        setTeamLogoError('Não foi possível ler a imagem selecionada.');
+        return;
+      }
+
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const maxDim = 256;
+          const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+          const targetWidth = Math.max(1, Math.round((img.width || maxDim) * scale));
+          const targetHeight = Math.max(1, Math.round((img.height || maxDim) * scale));
+
+          const canvas = document.createElement('canvas');
+          canvas.width = targetWidth;
+          canvas.height = targetHeight;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            setTeamForm((p) => ({ ...p, crestImageUrl: rawDataUrl }));
+            setTeamLogoFileName(file.name);
+            return;
+          }
+
+          ctx.clearRect(0, 0, targetWidth, targetHeight);
+          ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
+
+          const preferWebp = canvas.toDataURL('image/webp', 0.88);
+          const optimizedDataUrl = preferWebp.startsWith('data:image/webp')
+            ? preferWebp
+            : canvas.toDataURL(file.type === 'image/jpeg' ? 'image/jpeg' : 'image/png', 0.88);
+
+          setTeamForm((p) => ({ ...p, crestImageUrl: optimizedDataUrl }));
+          setTeamLogoFileName(file.name);
+          setTeamLogoError('');
+        } catch {
+          setTeamForm((p) => ({ ...p, crestImageUrl: rawDataUrl }));
+          setTeamLogoFileName(file.name);
+        }
+      };
+      img.onerror = () => {
+        setTeamLogoError('Arquivo de imagem inválido. Tente outra foto.');
+      };
+      img.src = rawDataUrl;
+    };
+    reader.onerror = () => {
+      setTeamLogoError('Não foi possível ler a imagem selecionada.');
+    };
+    reader.readAsDataURL(file);
+  }
+
+  function handleResetTeamForm() {
+    setEditingTeamId(null);
+    setTeamLogoError('');
+    setTeamLogoFileName('');
+    setTeamForm({
+      name: '',
+      groupName: 'Grupo A',
+      status: 'confirmed',
+      crestImageUrl: '',
+    });
+  }
+
+  function findTargetTeamForForm(): Team | undefined {
+    if (editingTeamId) {
+      return db.teams.find((t) => t.id === editingTeamId);
+    }
+    const norm = normalizeText(teamForm.name);
+    if (!norm) return undefined;
+    return db.teams.find((t) => normalizeText(t.name) === norm);
+  }
+
   function handleSaveTeam(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const name = teamForm.name.trim();
     if (name.length < 2) return;
     const safeCrest =
-      teamForm.crestImageUrl.trim() && isSafeHttpUrl(teamForm.crestImageUrl)
+      teamForm.crestImageUrl.trim() && isSafeTeamImageSrc(teamForm.crestImageUrl)
         ? teamForm.crestImageUrl.trim()
         : '';
 
+    const matchedTeam = findTargetTeamForForm();
+    const targetId = editingTeamId ?? matchedTeam?.id ?? null;
+
     saveMutation((prev) => {
-      if (editingTeamId) {
+      if (targetId) {
         return {
           ...prev,
           teams: prev.teams.map((t) =>
-            t.id === editingTeamId
+            t.id === targetId
               ? {
                   ...t,
                   name,
@@ -1655,7 +1753,7 @@ export function AdminPanel({
               : t,
           ),
           registrations: prev.registrations.map((r) =>
-            r.teamId === editingTeamId ? { ...r, teamName: name } : r,
+            r.teamId === targetId ? { ...r, teamName: name } : r,
           ),
         };
       }
@@ -1669,15 +1767,9 @@ export function AdminPanel({
         createdAt: new Date().toISOString(),
       };
       return { ...prev, teams: [...prev.teams, newTeam] };
-    }, editingTeamId ? 'Equipe atualizada.' : 'Equipe cadastrada.');
+    }, targetId ? 'Equipe e logo salvos com sucesso.' : 'Equipe cadastrada com sucesso.');
 
-    setEditingTeamId(null);
-    setTeamForm({
-      name: '',
-      groupName: 'Grupo A',
-      status: 'confirmed',
-      crestImageUrl: '',
-    });
+    handleResetTeamForm();
   }
 
   function handleSaveMatch(event: FormEvent<HTMLFormElement>) {
@@ -3208,7 +3300,7 @@ export function AdminPanel({
                   {editingTeamId && (
                     <button
                       type="button"
-                      onClick={() => setEditingTeamId(null)}
+                      onClick={handleResetTeamForm}
                       className="cursor-pointer text-xs font-semibold text-gold-700 hover:text-obsidian-950"
                     >
                       Cancelar edição
@@ -3259,29 +3351,90 @@ export function AdminPanel({
                     </select>
                   </div>
                   <div>
-                    <label className={labelClass}>URL do escudo (opcional)</label>
-                    <input
-                      type="url"
-                      placeholder="https://..."
-                      value={teamForm.crestImageUrl}
-                      onChange={(e) =>
-                        setTeamForm((p) => ({
-                          ...p,
-                          crestImageUrl: e.target.value,
-                        }))
-                      }
-                      className={inputClass}
-                    />
+                    <label className={labelClass}>Foto do logo da equipe (opcional)</label>
+                    <div className="flex items-center gap-2.5 rounded-md border border-gold-300 bg-white px-2.5 py-1.5">
+                      <div className="flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-full border border-gold-400 bg-obsidian-950">
+                        {teamForm.crestImageUrl &&
+                        isSafeTeamImageSrc(teamForm.crestImageUrl) ? (
+                          <img
+                            src={teamForm.crestImageUrl}
+                            alt="Prévia do logo da equipe"
+                            className="h-full w-full object-cover"
+                          />
+                        ) : (
+                          <ImagePlus
+                            className="h-3.5 w-3.5 text-gold-300"
+                            aria-hidden="true"
+                          />
+                        )}
+                      </div>
+
+                      <div className="min-w-0 flex-1">
+                        <label className="inline-flex cursor-pointer items-center gap-1.5 rounded border border-gold-300 bg-ivory-100 px-2.5 py-1 text-[11px] font-semibold text-obsidian-900 transition-colors hover:border-gold-600 hover:bg-gold-50">
+                          <ImagePlus className="h-3.5 w-3.5 text-gold-700" aria-hidden="true" />
+                          <span>
+                            {teamForm.crestImageUrl ? 'Trocar foto' : 'Adicionar foto'}
+                          </span>
+                          <input
+                            type="file"
+                            accept="image/png,image/jpeg,image/webp"
+                            onChange={handleTeamLogoFileChange}
+                            className="sr-only"
+                          />
+                        </label>
+                        {teamLogoFileName && (
+                          <p className="mt-0.5 truncate text-[10px] text-gold-700">
+                            {teamLogoFileName}
+                          </p>
+                        )}
+                      </div>
+
+                      {teamForm.crestImageUrl && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTeamForm((p) => ({ ...p, crestImageUrl: '' }));
+                            setTeamLogoFileName('');
+                            setTeamLogoError('');
+                          }}
+                          title="Remover foto do logo"
+                          aria-label="Remover foto do logo"
+                          className="cursor-pointer rounded p-1 text-gold-700 hover:bg-ivory-100 hover:text-obsidian-950"
+                        >
+                          <X className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      )}
+                    </div>
+                    {teamLogoError && (
+                      <p className="mt-1 text-[11px] font-medium text-red-700">
+                        {teamLogoError}
+                      </p>
+                    )}
                   </div>
                 </div>
 
-                <button
-                  type="submit"
-                  className="gold-metallic-btn inline-flex cursor-pointer items-center gap-2 rounded-md px-5 py-2.5 text-xs font-bold"
-                >
-                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>{editingTeamId ? 'Salvar equipe' : 'Cadastrar equipe'}</span>
-                </button>
+                <div className="flex flex-wrap items-center gap-3 pt-1">
+                  <button
+                    type="submit"
+                    className="gold-metallic-btn inline-flex cursor-pointer items-center gap-2 rounded-md px-5 py-2.5 text-xs font-bold"
+                  >
+                    <Save className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>
+                      {editingTeamId || findTargetTeamForForm()
+                        ? 'Salvar'
+                        : 'Salvar equipe'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleResetTeamForm}
+                    className="inline-flex cursor-pointer items-center gap-2 rounded-md border border-gold-300 bg-white px-4 py-2.5 text-xs font-semibold text-obsidian-900 transition-colors hover:border-gold-600 hover:bg-ivory-100"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5 text-gold-700" aria-hidden="true" />
+                    <span>Resetar</span>
+                  </button>
+                </div>
               </form>
 
               <div className="royal-panel overflow-hidden rounded-xl">
@@ -3305,7 +3458,23 @@ export function AdminPanel({
                         {db.teams.map((team) => (
                           <tr key={team.id} className="hover:bg-ivory-100/70">
                             <td className="py-3.5 pl-5 pr-3 font-bold text-obsidian-900">
-                              {team.name}
+                              <div className="flex items-center gap-2.5">
+                                <div className="flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-full border border-gold-400 bg-obsidian-950">
+                                  {team.crestImageUrl &&
+                                  isSafeTeamImageSrc(team.crestImageUrl) ? (
+                                    <img
+                                      src={team.crestImageUrl}
+                                      alt={`Logo ${team.name}`}
+                                      className="h-full w-full object-cover"
+                                    />
+                                  ) : (
+                                    <span className="font-display text-[10px] font-bold text-gold-200">
+                                      {team.emblemInitials}
+                                    </span>
+                                  )}
+                                </div>
+                                <span>{team.name}</span>
+                              </div>
                             </td>
                             <td className="px-3 py-3.5 text-obsidian-800">
                               {team.groupName}
@@ -3322,6 +3491,8 @@ export function AdminPanel({
                                   type="button"
                                   onClick={() => {
                                     setEditingTeamId(team.id);
+                                    setTeamLogoError('');
+                                    setTeamLogoFileName('');
                                     setTeamForm({
                                       name: team.name,
                                       groupName: team.groupName,

@@ -72,6 +72,15 @@ export function isSafePdfUrlOrData(value: string): boolean {
   return isSafeHttpUrl(trimmed);
 }
 
+export function isSafeTeamImageSrc(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[a-z0-9+/=\s]+$/i.test(trimmed)) {
+    return true;
+  }
+  return isSafeHttpUrl(trimmed);
+}
+
 export interface RegistrationFormInput {
   fullName: string;
   age: string;
