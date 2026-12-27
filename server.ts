@@ -896,6 +896,8 @@ async function startServer() {
       .filter((s) => /^https:\/\/[a-z0-9.-]+(:\d+)?$/i.test(s)),
   ]);
   app.use('/api', (req: Request, res: Response, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
     const origin = req.headers.origin;
     if (typeof origin === 'string' && allowedOrigins.has(origin)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
@@ -943,6 +945,8 @@ async function startServer() {
       environment: isProduction ? 'production' : 'development',
       storage: health.storage,
       databaseConnected: health.connected,
+      ...(health.errorCode ? { dbErrorCode: health.errorCode } : {}),
+      ...(health.errorMessage && !isProduction ? { dbErrorMessage: health.errorMessage } : {}),
       manualConfirmationOnly: true,
       adminEnvConfigured: {
         master: Boolean(process.env.ADMIN_MASTER_PASSWORD?.trim()),

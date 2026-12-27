@@ -126,7 +126,31 @@ export function loadDatabase(): RoyalCupDatabase {
 
 export function saveDatabase(db: RoyalCupDatabase): { ok: boolean; error?: string } {
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(db));
+    const sanitizedForLocalCache: RoyalCupDatabase = {
+      ...db,
+      registrations: db.registrations.map((r) => ({
+        id: r.id,
+        fullName: r.fullName,
+        age: r.age,
+        phone: '',
+        jerseyNumber: r.jerseyNumber,
+        teamName: r.teamName,
+        teamId: r.teamId,
+        status: r.status,
+        acceptedRegulation: r.acceptedRegulation,
+        acceptedPrivacy: r.acceptedPrivacy,
+        goals: r.goals,
+        createdAt: r.createdAt,
+        paymentStatus: r.paymentStatus,
+        paymentAmountCents: r.paymentAmountCents,
+        paymentRef: r.paymentRef,
+        hasReceipt: r.hasReceipt,
+      })),
+    };
+    window.localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify(sanitizedForLocalCache),
+    );
     return { ok: true };
   } catch {
     return {

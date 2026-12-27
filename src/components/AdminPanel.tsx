@@ -1456,8 +1456,24 @@ export function AdminPanel({
 
   async function handleLogout() {
     const token = sessionToken;
+    closeReceiptPreview();
+    setPaymentActionModal(null);
     setSessionToken(null);
     setOrganizerName('');
+    onUpdateDb((prev) => ({
+      ...prev,
+      registrations: prev.registrations.map((r) => ({
+        ...r,
+        phone: '',
+        paymentPayerName: undefined,
+        paymentReceiptRef: undefined,
+        paymentPayerBank: undefined,
+        paymentTransactionId: undefined,
+        paymentRecoveryNote: undefined,
+        paymentRejectionReason: undefined,
+        paymentHistory: undefined,
+      })),
+    }));
     if (token) {
       try {
         await fetch(apiUrl('/api/admin/logout'), {

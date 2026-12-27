@@ -319,8 +319,18 @@ export function createRoyalCupStorage(options: {
   );
   const receiptsDir = path.resolve(options.rootDir, '.royal-cup-receipts');
 
-  const supabaseUrl = process.env.SUPABASE_URL?.trim() || '';
+  const rawSupabaseUrl = process.env.SUPABASE_URL?.trim() || '';
+  const supabaseUrl = /^https:\/\/[a-z0-9.-]+(:\d+)?$/i.test(
+    rawSupabaseUrl.replace(/\/+$/, ''),
+  )
+    ? rawSupabaseUrl.replace(/\/+$/, '')
+    : '';
   const supabaseServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() || '';
+  const receiptsBucket =
+    (process.env.SUPABASE_RECEIPTS_BUCKET?.trim() || 'payment-receipts').replace(
+      /[^a-z0-9-_]/gi,
+      '',
+    ) || 'payment-receipts';
   const hasSupabase = Boolean(supabaseUrl && supabaseServiceKey);
 
   const supabase: SupabaseClient | null = hasSupabase
@@ -338,6 +348,41 @@ export function createRoyalCupStorage(options: {
     : options.isProduction
       ? 'unconfigured'
       : 'local-dev';
+
+  const STORAGE_POINTER_PREFIX = 'storage://';
+
+  function parseStoragePointer(
+    raw: string,
+  ): { bucket: string; objectPath: string } | null {
+    if (!raw.startsWith(STORAGE_POINTER_PREFIX)) return null;
+    const rest = raw.slice(STORAGE_POINTER_PREFIX.length);
+    const slashIdx = rest.indexOf('/');
+    if (slashIdx <= 0 || slashIdx >= rest.length - 1) return null;
+    const bucket = rest.slice(0, slashIdx);
+    const objectPath = rest.slice(slashIdx + 1);
+    if (!bucket || !objectPath || objectPath.includes('..')) return null;
+    return { bucket, objectPath };
+  }
+
+  async function removeSupabaseStorageObjectIfPointer(
+    registrationId: string,
+  ): Promise<void> {
+    if (!supabase) return;
+    try {
+      const { data } = await supabase
+        .from('payment_receipts')
+        .select('file_base64')
+        .eq('registration_id', registrationId)
+        .maybeSingle();
+      const raw = (data as { file_base64?: string } | null)?.file_base64 || '';
+      const ptr = parseStoragePointer(raw);
+      if (ptr) {
+        await supabase.storage.from(ptr.bucket).remove([ptr.objectPath]);
+      }
+    } catch {
+      // Best-effort private bucket cleanup
+    }
+  }
 
   function requireConfigured(): void {
     if (mode === 'unconfigured') {
@@ -471,12 +516,88 @@ export function createRoyalCupStorage(options: {
     });
   }
 
+  function isMissingTableError(
+    error: { code?: string; message?: string } | null | undefined,
+  ): boolean {
+    if (!error) return false;
+    return (
+      error.code === 'PGRST205' ||
+      error.code === '42P01' ||
+      /could not find the table/i.test(error.message || '')
+    );
+  }
+
+  function saveLocalReceipt(
+    receipt: ValidatedReceiptPayload,
+    previousLocalStoredFile?: string,
+  ): string {
+    fs.mkdirSync(receiptsDir, { recursive: true, mode: 0o700 });
+    const storedFile = `rcpt_${crypto.randomBytes(12).toString('hex')}.${receipt.ext}`;
+    const resolved = resolveConfinedReceiptPath(storedFile);
+    if (!resolved) {
+      throw new Error('Falha ao definir caminho seguro do comprovante.');
+    }
+    fs.writeFileSync(resolved, receipt.buffer, { mode: 0o600 });
+    if (previousLocalStoredFile && previousLocalStoredFile !== storedFile) {
+      removeLocalReceiptFile(previousLocalStoredFile);
+    }
+    return storedFile;
+  }
+
+  function loadLocalReceipt(
+    registration: ServerAthleteRegistration,
+  ): { buffer: Buffer; mime: string; originalName: string } | null {
+    if (!registration.paymentReceiptStoredFile) return null;
+    const resolved = resolveConfinedReceiptPath(
+      registration.paymentReceiptStoredFile,
+    );
+    if (!resolved || !fs.existsSync(resolved)) return null;
+    return {
+      buffer: fs.readFileSync(resolved),
+      mime: registration.paymentReceiptMime || 'application/octet-stream',
+      originalName: registration.paymentReceiptOriginalName || 'comprovante',
+    };
+  }
+
+  function readLocalSettingsFile(): Partial<ServerSiteSettings> {
+    try {
+      if (!fs.existsSync(settingsPath)) return {};
+      const parsed = JSON.parse(
+        fs.readFileSync(settingsPath, 'utf8'),
+      ) as unknown;
+      return parsed && typeof parsed === 'object'
+        ? (parsed as Partial<ServerSiteSettings>)
+        : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function readLocalPaymentConfigFile(): Partial<ServerPaymentConfig> {
+    try {
+      if (!fs.existsSync(paymentConfigPath)) return {};
+      const parsed = JSON.parse(
+        fs.readFileSync(paymentConfigPath, 'utf8'),
+      ) as unknown;
+      return parsed && typeof parsed === 'object'
+        ? (parsed as Partial<ServerPaymentConfig>)
+        : {};
+    } catch {
+      return {};
+    }
+  }
+
   return {
     getStorageMode(): StorageMode {
       return mode;
     },
 
-    async checkHealth(): Promise<{ connected: boolean; storage: StorageMode }> {
+    async checkHealth(): Promise<{
+      connected: boolean;
+      storage: StorageMode;
+      errorCode?: string;
+      errorMessage?: string;
+    }> {
       if (mode === 'unconfigured') {
         return { connected: false, storage: 'unconfigured' };
       }
@@ -489,10 +610,29 @@ export function createRoyalCupStorage(options: {
       try {
         const { error } = await supabase
           .from('registrations')
-          .select('id', { count: 'exact', head: true });
-        return { connected: !error, storage: 'supabase' };
-      } catch {
-        return { connected: false, storage: 'supabase' };
+          .select('id, created_at')
+          .limit(1);
+        if (error) {
+          console.error('[supabase] checkHealth error:', error.code, error.message);
+          return {
+            connected: false,
+            storage: 'supabase',
+            errorCode: isMissingTableError(error)
+              ? 'SCHEMA_NOT_INITIALIZED'
+              : error.code || 'UNKNOWN',
+            errorMessage: isMissingTableError(error)
+              ? 'Execute supabase/schema.sql no SQL Editor do Supabase para criar as tabelas.'
+              : error.message || 'Database error',
+          };
+        }
+        return { connected: true, storage: 'supabase' };
+      } catch (err) {
+        return {
+          connected: false,
+          storage: 'supabase',
+          errorCode: 'EXCEPTION',
+          errorMessage: err instanceof Error ? err.message : 'Unknown exception',
+        };
       }
     },
 
@@ -506,6 +646,15 @@ export function createRoyalCupStorage(options: {
         .select('*')
         .order('created_at', { ascending: false });
       if (error) {
+        if (isMissingTableError(error)) {
+          if (!options.isProduction) {
+            return readLocalRegistrations();
+          }
+          throw new StorageUnavailableError(
+            'As tabelas do Supabase ainda não foram criadas. Execute supabase/schema.sql no SQL Editor do Supabase.',
+          );
+        }
+        console.error('[supabase] listRegistrations error:', error.code, error.message);
         throw new StorageUnavailableError(
           'Falha ao consultar inscrições no banco de dados.',
         );
@@ -526,6 +675,14 @@ export function createRoyalCupStorage(options: {
         .eq('id', id)
         .maybeSingle();
       if (error) {
+        if (isMissingTableError(error)) {
+          if (!options.isProduction) {
+            return readLocalRegistrations().find((r) => r.id === id) ?? null;
+          }
+          throw new StorageUnavailableError(
+            'As tabelas do Supabase ainda não foram criadas. Execute supabase/schema.sql no SQL Editor do Supabase.',
+          );
+        }
         throw new StorageUnavailableError(
           'Falha ao localizar inscrição no banco de dados.',
         );
@@ -544,6 +701,16 @@ export function createRoyalCupStorage(options: {
         .from('registrations')
         .insert(registrationToRow(entry));
       if (error) {
+        if (isMissingTableError(error)) {
+          if (!options.isProduction) {
+            const existing = readLocalRegistrations();
+            writeLocalRegistrations([entry, ...existing]);
+            return;
+          }
+          throw new StorageUnavailableError(
+            'As tabelas do Supabase ainda não foram criadas. Execute supabase/schema.sql no SQL Editor do Supabase.',
+          );
+        }
         if (error.code === '23505') {
           throw new DuplicateTransactionError(
             'Registro duplicado detectado no banco de dados.',
@@ -571,6 +738,19 @@ export function createRoyalCupStorage(options: {
         .update(row)
         .eq('id', entry.id);
       if (error) {
+        if (isMissingTableError(error)) {
+          if (!options.isProduction) {
+            const existing = readLocalRegistrations();
+            const idx = existing.findIndex((item) => item.id === entry.id);
+            if (idx === -1) return;
+            existing[idx] = entry;
+            writeLocalRegistrations(existing);
+            return;
+          }
+          throw new StorageUnavailableError(
+            'As tabelas do Supabase ainda não foram criadas. Execute supabase/schema.sql no SQL Editor do Supabase.',
+          );
+        }
         if (
           error.code === '23514' &&
           entry.paymentStatus === 'not_found' &&
@@ -611,12 +791,22 @@ export function createRoyalCupStorage(options: {
         writeLocalRegistrations(existing.filter((item) => item.id !== id));
         return;
       }
-      // ON DELETE CASCADE on payment_receipts removes the private receipt automatically
+      // Remove private Storage object first (if stored in bucket), then cascade-delete DB rows
+      await removeSupabaseStorageObjectIfPointer(id);
       const { error } = await supabase!
         .from('registrations')
         .delete()
         .eq('id', id);
       if (error) {
+        if (isMissingTableError(error) && !options.isProduction) {
+          const existing = readLocalRegistrations();
+          const target = existing.find((item) => item.id === id);
+          if (target?.paymentReceiptStoredFile) {
+            removeLocalReceiptFile(target.paymentReceiptStoredFile);
+          }
+          writeLocalRegistrations(existing.filter((item) => item.id !== id));
+          return;
+        }
         throw new StorageUnavailableError(
           'Falha ao remover inscrição no banco de dados.',
         );
@@ -630,17 +820,31 @@ export function createRoyalCupStorage(options: {
     ): Promise<string | undefined> {
       requireConfigured();
       if (mode === 'local-dev') {
-        fs.mkdirSync(receiptsDir, { recursive: true, mode: 0o700 });
-        const storedFile = `rcpt_${crypto.randomBytes(12).toString('hex')}.${receipt.ext}`;
-        const resolved = resolveConfinedReceiptPath(storedFile);
-        if (!resolved) {
-          throw new Error('Falha ao definir caminho seguro do comprovante.');
+        return saveLocalReceipt(receipt, previousLocalStoredFile);
+      }
+
+      // Clean up any previous private storage object before uploading replacement
+      await removeSupabaseStorageObjectIfPointer(registrationId);
+
+      // Prefer private Supabase Storage bucket (public = false, service_role only);
+      // transparently fall back to RLS-locked payment_receipts table if bucket is not yet provisioned
+      const safeRegSegment = registrationId.replace(/[^a-zA-Z0-9_-]/g, '');
+      const objectPath = `${safeRegSegment}/rcpt_${crypto.randomBytes(12).toString('hex')}.${receipt.ext}`;
+      let storedPayload = receipt.buffer.toString('base64');
+
+      try {
+        const uploadRes = await supabase!.storage
+          .from(receiptsBucket)
+          .upload(objectPath, receipt.buffer, {
+            contentType: receipt.mime,
+            upsert: true,
+            cacheControl: '0',
+          });
+        if (!uploadRes.error) {
+          storedPayload = `${STORAGE_POINTER_PREFIX}${receiptsBucket}/${objectPath}`;
         }
-        fs.writeFileSync(resolved, receipt.buffer, { mode: 0o600 });
-        if (previousLocalStoredFile && previousLocalStoredFile !== storedFile) {
-          removeLocalReceiptFile(previousLocalStoredFile);
-        }
-        return storedFile;
+      } catch {
+        // Fallback to RLS-locked payment_receipts table below
       }
 
       const { error } = await supabase!.from('payment_receipts').upsert(
@@ -648,13 +852,21 @@ export function createRoyalCupStorage(options: {
           registration_id: registrationId,
           original_name: receipt.originalName,
           mime_type: receipt.mime,
-          file_base64: receipt.buffer.toString('base64'),
+          file_base64: storedPayload,
           size_bytes: receipt.buffer.length,
           uploaded_at: new Date().toISOString(),
         },
         { onConflict: 'registration_id' },
       );
       if (error) {
+        if (isMissingTableError(error)) {
+          if (!options.isProduction) {
+            return saveLocalReceipt(receipt, previousLocalStoredFile);
+          }
+          throw new StorageUnavailableError(
+            'As tabelas do Supabase ainda não foram criadas. Execute supabase/schema.sql no SQL Editor do Supabase.',
+          );
+        }
         throw new StorageUnavailableError(
           'Falha ao armazenar comprovante privado no banco de dados.',
         );
@@ -667,16 +879,7 @@ export function createRoyalCupStorage(options: {
     ): Promise<{ buffer: Buffer; mime: string; originalName: string } | null> {
       requireConfigured();
       if (mode === 'local-dev') {
-        if (!registration.paymentReceiptStoredFile) return null;
-        const resolved = resolveConfinedReceiptPath(
-          registration.paymentReceiptStoredFile,
-        );
-        if (!resolved || !fs.existsSync(resolved)) return null;
-        return {
-          buffer: fs.readFileSync(resolved),
-          mime: registration.paymentReceiptMime || 'application/octet-stream',
-          originalName: registration.paymentReceiptOriginalName || 'comprovante',
-        };
+        return loadLocalReceipt(registration);
       }
 
       const { data, error } = await supabase!
@@ -684,12 +887,35 @@ export function createRoyalCupStorage(options: {
         .select('original_name, mime_type, file_base64')
         .eq('registration_id', registration.id)
         .maybeSingle();
-      if (error || !data) return null;
+      if (error) {
+        if (isMissingTableError(error) && !options.isProduction) {
+          return loadLocalReceipt(registration);
+        }
+        return null;
+      }
+      if (!data) {
+        return !options.isProduction ? loadLocalReceipt(registration) : null;
+      }
       const row = data as {
         original_name: string;
         mime_type: string;
         file_base64: string;
       };
+
+      const ptr = parseStoragePointer(row.file_base64 || '');
+      if (ptr) {
+        const dlRes = await supabase!.storage
+          .from(ptr.bucket)
+          .download(ptr.objectPath);
+        if (dlRes.error || !dlRes.data) return null;
+        const arrBuf = await dlRes.data.arrayBuffer();
+        return {
+          buffer: Buffer.from(arrBuf),
+          mime: row.mime_type || 'application/octet-stream',
+          originalName: row.original_name || 'comprovante',
+        };
+      }
+
       return {
         buffer: Buffer.from(row.file_base64, 'base64'),
         mime: row.mime_type || 'application/octet-stream',
@@ -700,17 +926,7 @@ export function createRoyalCupStorage(options: {
     async readSiteSettings(): Promise<Partial<ServerSiteSettings>> {
       if (mode === 'unconfigured') return {};
       if (mode === 'local-dev') {
-        try {
-          if (!fs.existsSync(settingsPath)) return {};
-          const parsed = JSON.parse(
-            fs.readFileSync(settingsPath, 'utf8'),
-          ) as unknown;
-          return parsed && typeof parsed === 'object'
-            ? (parsed as Partial<ServerSiteSettings>)
-            : {};
-        } catch {
-          return {};
-        }
+        return readLocalSettingsFile();
       }
       try {
         const { data, error } = await supabase!
@@ -718,7 +934,13 @@ export function createRoyalCupStorage(options: {
           .select('settings_json')
           .eq('id', 'default')
           .maybeSingle();
-        if (error || !data) return {};
+        if (error) {
+          if (isMissingTableError(error) && !options.isProduction) {
+            return readLocalSettingsFile();
+          }
+          return {};
+        }
+        if (!data) return {};
         const json = (data as { settings_json?: unknown }).settings_json;
         return json && typeof json === 'object'
           ? (json as Partial<ServerSiteSettings>)
@@ -748,6 +970,13 @@ export function createRoyalCupStorage(options: {
         { onConflict: 'id' },
       );
       if (error) {
+        if (isMissingTableError(error) && !options.isProduction) {
+          fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2), {
+            mode: 0o600,
+            encoding: 'utf8',
+          });
+          return;
+        }
         throw new StorageUnavailableError(
           'Falha ao salvar configurações no banco de dados.',
         );
@@ -757,17 +986,7 @@ export function createRoyalCupStorage(options: {
     async readPaymentConfig(): Promise<Partial<ServerPaymentConfig>> {
       if (mode === 'unconfigured') return {};
       if (mode === 'local-dev') {
-        try {
-          if (!fs.existsSync(paymentConfigPath)) return {};
-          const parsed = JSON.parse(
-            fs.readFileSync(paymentConfigPath, 'utf8'),
-          ) as unknown;
-          return parsed && typeof parsed === 'object'
-            ? (parsed as Partial<ServerPaymentConfig>)
-            : {};
-        } catch {
-          return {};
-        }
+        return readLocalPaymentConfigFile();
       }
       try {
         const { data, error } = await supabase!
@@ -775,7 +994,13 @@ export function createRoyalCupStorage(options: {
           .select('config_json')
           .eq('id', 'default')
           .maybeSingle();
-        if (error || !data) return {};
+        if (error) {
+          if (isMissingTableError(error) && !options.isProduction) {
+            return readLocalPaymentConfigFile();
+          }
+          return {};
+        }
+        if (!data) return {};
         const json = (data as { config_json?: unknown }).config_json;
         return json && typeof json === 'object'
           ? (json as Partial<ServerPaymentConfig>)
@@ -803,6 +1028,13 @@ export function createRoyalCupStorage(options: {
         { onConflict: 'id' },
       );
       if (error) {
+        if (isMissingTableError(error) && !options.isProduction) {
+          fs.writeFileSync(paymentConfigPath, JSON.stringify(config, null, 2), {
+            mode: 0o600,
+            encoding: 'utf8',
+          });
+          return;
+        }
         throw new StorageUnavailableError(
           'Falha ao salvar configuração de pagamento no banco de dados.',
         );

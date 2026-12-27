@@ -1,0 +1,30 @@
+# Render Blueprint — Backend Privado da Royal Cup POA
+# Todos os segredos usam sync: false para serem preenchidos apenas no painel do Render,
+# nunca no codigo publicado no GitHub.
+services:
+  - type: web
+    name: royal-cup-poa-api
+    runtime: node
+    plan: free
+    buildCommand: npm ci && npm run build:render
+    startCommand: npm run start:render
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: SUPABASE_RECEIPTS_BUCKET
+        value: payment-receipts
+      - key: ADMIN_MASTER_PASSWORD
+        sync: false
+      - key: ADMIN_MANOELLA_PASSWORD
+        sync: false
+      - key: ADMIN_ARTHUR_PASSWORD
+        sync: false
+      - key: ADMIN_SESSION_SECRET
+        generateValue: true
+      - key: ALLOWED_ORIGINS
+        value: https://royalcupoa.com.br,https://www.royalcupoa.com.br
