@@ -15,6 +15,7 @@ import {
   sortNotices,
 } from './lib/storage';
 import { apiUrl } from './lib/api';
+import { parseRoyalCupRoute } from './lib/payment';
 import { Header } from './components/Header';
 import { HeroSection } from './components/HeroSection';
 import { AboutSection } from './components/AboutSection';
@@ -41,19 +42,44 @@ export default function App() {
   const dbRef = useRef(db);
   dbRef.current = db;
 
+  const initialRouteRef = useRef(parseRoyalCupRoute());
+  const initialRoute = initialRouteRef.current;
+
   const [adminOpen, setAdminOpen] = useState(false);
   const [privacyOpen, setPrivacyOpen] = useState(false);
-  const [paymentOpen, setPaymentOpen] = useState(false);
-  const [confirmationOpen, setConfirmationOpen] = useState(false);
-  const [confirmationLoading, setConfirmationLoading] = useState(false);
+  const [paymentOpen, setPaymentOpen] = useState(
+    () => initialRoute.view === 'payment',
+  );
+  const [confirmationOpen, setConfirmationOpen] = useState(
+    () => initialRoute.view === 'confirmation',
+  );
+  const [confirmationLoading, setConfirmationLoading] = useState(
+    () => initialRoute.view === 'confirmation',
+  );
   const [confirmationError, setConfirmationError] = useState('');
   const [confirmationData, setConfirmationData] =
     useState<VerifiedConfirmationData | null>(null);
   const [paymentConfig, setPaymentConfig] = useState<PublicPaymentConfig | null>(null);
   const [paymentSession, setPaymentSession] = useState<PaymentCheckoutSession | null>(null);
-  const [privateLinkLoading, setPrivateLinkLoading] = useState(false);
+  const [privateLinkMode, setPrivateLinkMode] = useState(
+    () => initialRoute.view === 'payment' && initialRoute.hasPrivateCredentials,
+  );
+  const [privateLinkLoading, setPrivateLinkLoading] = useState(
+    () => initialRoute.view === 'payment' && initialRoute.hasPrivateCredentials,
+  );
   const [privateLinkError, setPrivateLinkError] = useState('');
+  const [privateLinkCanRetry, setPrivateLinkCanRetry] = useState(false);
+  const [privateLinkParams, setPrivateLinkParams] = useState<{
+    id: string;
+    token: string;
+  } | null>(() =>
+    initialRoute.view === 'payment' && initialRoute.hasPrivateCredentials
+      ? { id: initialRoute.id, token: initialRoute.token }
+      : null,
+  );
+  const [suppressAutoRedirect, setSuppressAutoRedirect] = useState(false);
   const [centerTab, setCenterTab] = useState<CenterTab>('standings');
+  const privateLinkReqIdRef = useRef(0);
 
   // Discreet 5-tap counter on the footer emblem
   const tapCounterRef = useRef<{ count: number; lastTap: number }>({
@@ -128,33 +154,84 @@ export default function App() {
 
   const loadPrivateAccessSession = useCallback(
     async (regId: string, token: string) => {
+      const reqId = ++privateLinkReqIdRef.current;
       setPrivateLinkLoading(true);
       setPrivateLinkError('');
-      try {
-        const params = new URLSearchParams({ id: regId, token });
-        const res = await fetch(
-          apiUrl(`/api/payments/private-access?${params.toString()}`),
-          { cache: 'no-store' },
-        );
-        const data = (await res.json()) as {
-          ok?: boolean;
-          error?: string;
-          payment?: PaymentCheckoutSession;
-        };
-        if (!res.ok || !data.ok || !data.payment) {
+      setPrivateLinkCanRetry(false);
+      setPaymentSession((prev) =>
+        prev && prev.registrationId === regId ? prev : null,
+      );
+
+      const params = new URLSearchParams({ id: regId, token });
+      const endpoint = apiUrl(`/api/payments/private-access?${params.toString()}`);
+      const retryDelaysMs = [2000, 3500];
+
+      for (let attempt = 0; attempt <= retryDelaysMs.length; attempt += 1) {
+        try {
+          const res = await fetch(endpoint, { cache: 'no-store' });
+          const rawText = await res.text();
+          let data: {
+            ok?: boolean;
+            error?: string;
+            payment?: PaymentCheckoutSession;
+          } = {};
+          let parsedJson = false;
+          try {
+            if (rawText) {
+              data = JSON.parse(rawText) as typeof data;
+              parsedJson = true;
+            }
+          } catch {
+            parsedJson = false;
+          }
+
+          if (reqId !== privateLinkReqIdRef.current) return;
+
+          if (res.ok && parsedJson && data.ok && data.payment) {
+            setPaymentSession(data.payment);
+            setPrivateLinkError('');
+            setPrivateLinkCanRetry(false);
+            setPrivateLinkLoading(false);
+            return;
+          }
+
+          // Retry transient server wake-up (5xx / non-JSON gateway response on Render)
+          const isTransient = res.status >= 500 || !parsedJson;
+          if (isTransient && attempt < retryDelaysMs.length) {
+            await new Promise((resolve) =>
+              window.setTimeout(resolve, retryDelaysMs[attempt]),
+            );
+            if (reqId !== privateLinkReqIdRef.current) return;
+            continue;
+          }
+
+          setPaymentSession(null);
+          setPrivateLinkCanRetry(isTransient);
           setPrivateLinkError(
-            data.error ||
-              'Não foi possível abrir sua inscrição por este link privado. Consulte abaixo informando seus dados.',
+            (parsedJson && data.error) ||
+              (isTransient
+                ? 'O servidor oficial está inicializando ou temporariamente indisponível. Clique em "Tentar novamente" em alguns segundos.'
+                : 'Link privado de acompanhamento inválido ou inscrição não localizada.'),
           );
+          setPrivateLinkLoading(false);
+          return;
+        } catch {
+          if (reqId !== privateLinkReqIdRef.current) return;
+          if (attempt < retryDelaysMs.length) {
+            await new Promise((resolve) =>
+              window.setTimeout(resolve, retryDelaysMs[attempt]),
+            );
+            if (reqId !== privateLinkReqIdRef.current) return;
+            continue;
+          }
+          setPaymentSession(null);
+          setPrivateLinkCanRetry(true);
+          setPrivateLinkError(
+            'Erro de conexão ao consultar sua inscrição no servidor oficial. Verifique sua internet e clique em "Tentar novamente".',
+          );
+          setPrivateLinkLoading(false);
           return;
         }
-        setPaymentSession(data.payment);
-      } catch {
-        setPrivateLinkError(
-          'Erro de conexão ao consultar seu link privado. Tente novamente ou informe seus dados abaixo.',
-        );
-      } finally {
-        setPrivateLinkLoading(false);
       }
     },
     [],
@@ -168,7 +245,7 @@ export default function App() {
       try {
         const params = new URLSearchParams();
         if (creds.token) params.set('token', creds.token);
-        if (creds.ref) params.set('ref', creds.ref);
+        else if (creds.ref) params.set('ref', creds.ref);
         const res = await fetch(
           apiUrl(
             `/api/payments/${encodeURIComponent(regId)}/confirmation?${params.toString()}`,
@@ -210,46 +287,25 @@ export default function App() {
     [],
   );
 
-  // Keep pathname (/pagamento, /confirmacao) and hash routes synced
+  // Keep pathname (/pagamento, /confirmacao) and hash routes synced across tabs, refreshes, and devices
   useEffect(() => {
-    const parseRouteParams = (): { id: string; token: string; ref: string } => {
-      const searchParams = new URLSearchParams(window.location.search);
-      let id = searchParams.get('inscricao')?.trim() || '';
-      let token = searchParams.get('chave')?.trim() || '';
-      let ref = searchParams.get('ref')?.trim() || '';
-      const hash = window.location.hash || '';
-      const qIdx = hash.indexOf('?');
-      if (qIdx !== -1) {
-        const hashParams = new URLSearchParams(hash.slice(qIdx + 1));
-        id = id || hashParams.get('inscricao')?.trim() || '';
-        token = token || hashParams.get('chave')?.trim() || '';
-        ref = ref || hashParams.get('ref')?.trim() || '';
-      }
-      return { id, token, ref };
-    };
-
     const syncLocation = () => {
-      const { pathname, hash } = window.location;
-      const normalizedHash = hash.toLowerCase();
-      const isConfirmationRoute =
-        pathname === '/confirmacao' ||
-        pathname === '/confirmacao/' ||
-        normalizedHash === '#confirmacao' ||
-        normalizedHash.startsWith('#confirmacao?');
-      const isPaymentRoute =
-        pathname === '/pagamento' ||
-        pathname === '/pagamento/' ||
-        normalizedHash === '#pagamento' ||
-        normalizedHash.startsWith('#pagamento?');
+      const route = parseRoyalCupRoute();
+      const { hash } = window.location;
 
-      if (isConfirmationRoute) {
+      if (route.view === 'confirmation') {
+        privateLinkReqIdRef.current += 1;
         setPaymentOpen(false);
+        setPrivateLinkMode(false);
+        setPrivateLinkLoading(false);
+        setPrivateLinkError('');
+        setPrivateLinkCanRetry(false);
+        setSuppressAutoRedirect(false);
         setConfirmationOpen(true);
-        const routeParams = parseRouteParams();
-        if (routeParams.id && (routeParams.token || routeParams.ref)) {
-          void loadVerifiedConfirmation(routeParams.id, {
-            token: routeParams.token || undefined,
-            ref: routeParams.ref || undefined,
+        if (route.id && (route.token || route.ref)) {
+          void loadVerifiedConfirmation(route.id, {
+            token: route.token || undefined,
+            ref: route.ref || undefined,
           });
         } else {
           setConfirmationData(null);
@@ -258,16 +314,48 @@ export default function App() {
             'A página de confirmação requer um link válido de inscrição já aprovada pela organização.',
           );
         }
-      } else if (isPaymentRoute) {
+      } else if (route.view === 'payment') {
         setConfirmationOpen(false);
         setPaymentOpen(true);
-        const routeParams = parseRouteParams();
-        if (routeParams.id && routeParams.token) {
-          void loadPrivateAccessSession(routeParams.id, routeParams.token);
+        if (route.hasPrivateCredentials) {
+          setPrivateLinkMode(true);
+          setPrivateLinkParams({ id: route.id, token: route.token });
+          setSuppressAutoRedirect(false);
+          try {
+            const canonicalParams = new URLSearchParams({
+              inscricao: route.id,
+              chave: route.token,
+            });
+            const canonicalUrl = `/#pagamento?${canonicalParams.toString()}`;
+            if (
+              window.location.pathname !== '/' ||
+              window.location.search !== '' ||
+              window.location.hash !== `#pagamento?${canonicalParams.toString()}`
+            ) {
+              window.history.replaceState(null, '', canonicalUrl);
+            }
+          } catch {
+            // Ignore history API restrictions in sandboxed environments
+          }
+          void loadPrivateAccessSession(route.id, route.token);
+        } else {
+          privateLinkReqIdRef.current += 1;
+          setPrivateLinkMode(false);
+          setPrivateLinkLoading(false);
+          setPrivateLinkError('');
+          setPrivateLinkCanRetry(false);
+          setPrivateLinkParams(null);
         }
       } else {
+        privateLinkReqIdRef.current += 1;
         setPaymentOpen(false);
         setConfirmationOpen(false);
+        setPrivateLinkMode(false);
+        setPrivateLinkLoading(false);
+        setPrivateLinkError('');
+        setPrivateLinkCanRetry(false);
+        setPrivateLinkParams(null);
+        setSuppressAutoRedirect(false);
       }
 
       if (hash === '#jogos') {
@@ -342,26 +430,59 @@ export default function App() {
   }, []);
 
   const handleOpenPayment = useCallback(() => {
+    setPrivateLinkMode(false);
+    setPrivateLinkLoading(false);
+    setPrivateLinkError('');
+    setPrivateLinkCanRetry(false);
+    setPrivateLinkParams(null);
+    setSuppressAutoRedirect(false);
     setPaymentOpen(true);
-    if (window.location.pathname !== '/pagamento') {
-      safePushUrl('/pagamento');
+    if (window.location.hash.toLowerCase() !== '#pagamento') {
+      safePushUrl('/#pagamento');
     }
   }, [safePushUrl]);
 
   const handleClosePayment = useCallback(() => {
+    privateLinkReqIdRef.current += 1;
     setPaymentOpen(false);
+    setPrivateLinkMode(false);
+    setPrivateLinkLoading(false);
     setPrivateLinkError('');
-    if (
-      window.location.pathname === '/pagamento' ||
-      window.location.pathname === '/pagamento/' ||
-      window.location.hash.toLowerCase().startsWith('#pagamento')
-    ) {
+    setPrivateLinkCanRetry(false);
+    setPrivateLinkParams(null);
+    setSuppressAutoRedirect(false);
+    const route = parseRoyalCupRoute();
+    if (route.view === 'payment' || route.hasPrivateCredentials) {
       safePushUrl('/');
     }
   }, [safePushUrl]);
 
+  const handleExitPrivateLinkMode = useCallback(() => {
+    privateLinkReqIdRef.current += 1;
+    setPrivateLinkMode(false);
+    setPrivateLinkLoading(false);
+    setPrivateLinkError('');
+    setPrivateLinkCanRetry(false);
+    setPrivateLinkParams(null);
+    setSuppressAutoRedirect(false);
+    setPaymentSession(null);
+    safePushUrl('/#pagamento');
+  }, [safePushUrl]);
+
+  const handleRetryPrivateLink = useCallback(() => {
+    if (!privateLinkParams) return;
+    void loadPrivateAccessSession(privateLinkParams.id, privateLinkParams.token);
+  }, [loadPrivateAccessSession, privateLinkParams]);
+
   const handleGoToRegistrationFromPayment = useCallback(() => {
+    privateLinkReqIdRef.current += 1;
     setPaymentOpen(false);
+    setPrivateLinkMode(false);
+    setPrivateLinkLoading(false);
+    setPrivateLinkError('');
+    setPrivateLinkCanRetry(false);
+    setPrivateLinkParams(null);
+    setSuppressAutoRedirect(false);
     safePushUrl('/#inscricoes');
     window.setTimeout(() => {
       document.getElementById('inscricoes')?.scrollIntoView({ behavior: 'smooth' });
@@ -371,6 +492,7 @@ export default function App() {
   const handleOpenConfirmation = useCallback(
     (sess: PaymentCheckoutSession) => {
       setPaymentOpen(false);
+      setSuppressAutoRedirect(false);
       setConfirmationOpen(true);
       const params = new URLSearchParams({ inscricao: sess.registrationId });
       if (sess.paymentToken) {
@@ -389,25 +511,36 @@ export default function App() {
 
   const handleViewRegistrationFromConfirmation = useCallback(() => {
     setConfirmationOpen(false);
+    setSuppressAutoRedirect(true);
     setPaymentOpen(true);
     const regId =
       confirmationData?.registrationId || paymentSession?.registrationId;
     const token =
       confirmationData?.paymentToken || paymentSession?.paymentToken;
     if (regId && token) {
+      setPrivateLinkMode(true);
+      setPrivateLinkParams({ id: regId, token });
       const params = new URLSearchParams({ inscricao: regId, chave: token });
       safePushUrl(`/#pagamento?${params.toString()}`);
       if (!paymentSession || paymentSession.registrationId !== regId) {
         void loadPrivateAccessSession(regId, token);
       }
     } else {
-      safePushUrl('/pagamento');
+      setPrivateLinkMode(false);
+      safePushUrl('/#pagamento');
     }
   }, [confirmationData, loadPrivateAccessSession, paymentSession, safePushUrl]);
 
   const handleBackHomeFromConfirmation = useCallback(() => {
+    privateLinkReqIdRef.current += 1;
     setConfirmationOpen(false);
     setPaymentOpen(false);
+    setPrivateLinkMode(false);
+    setPrivateLinkLoading(false);
+    setPrivateLinkError('');
+    setPrivateLinkCanRetry(false);
+    setPrivateLinkParams(null);
+    setSuppressAutoRedirect(false);
     setConfirmationError('');
     safePushUrl('/');
   }, [safePushUrl]);
@@ -640,20 +773,29 @@ export default function App() {
                 athleteName: data.fullName,
                 teamName: saved.teamName,
                 jerseyNumber: saved.jerseyNumber,
+                registrationStatus: saved.status,
                 createdAt: saved.createdAt,
               }
             : null,
         );
+        setPrivateLinkMode(false);
+        setPrivateLinkLoading(false);
         setPrivateLinkError('');
+        setPrivateLinkCanRetry(false);
+        setSuppressAutoRedirect(false);
         setPaymentOpen(true);
         if (payload.payment?.registrationId && payload.payment?.paymentToken) {
+          setPrivateLinkParams({
+            id: payload.payment.registrationId,
+            token: payload.payment.paymentToken,
+          });
           const params = new URLSearchParams({
             inscricao: payload.payment.registrationId,
             chave: payload.payment.paymentToken,
           });
           safePushUrl(`/#pagamento?${params.toString()}`);
-        } else if (window.location.pathname !== '/pagamento') {
-          safePushUrl('/pagamento');
+        } else if (window.location.hash.toLowerCase() !== '#pagamento') {
+          safePushUrl('/#pagamento');
         }
 
         return { ok: true };
@@ -728,10 +870,21 @@ export default function App() {
         session={paymentSession}
         publicConfig={paymentConfig}
         organizationWhatsapp={db.settings.whatsappNumber}
+        privateLinkMode={privateLinkMode}
         privateLinkLoading={privateLinkLoading}
         privateLinkError={privateLinkError}
+        privateLinkCanRetry={privateLinkCanRetry}
+        suppressAutoRedirect={suppressAutoRedirect}
+        onRetryPrivateLink={handleRetryPrivateLink}
+        onExitPrivateLinkMode={handleExitPrivateLinkMode}
         onSessionChange={(next) => {
           setPrivateLinkError('');
+          setPrivateLinkCanRetry(false);
+          setSuppressAutoRedirect(false);
+          if (!next) {
+            handleExitPrivateLinkMode();
+            return;
+          }
           setPaymentSession(next);
         }}
         onStatusUpdated={handlePaymentStatusUpdated}

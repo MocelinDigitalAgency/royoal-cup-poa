@@ -599,6 +599,11 @@ const lookupAttempts = new Map<string, { count: number; resetAt: number }>();
 const MAX_LOOKUP_ATTEMPTS = 30;
 const LOOKUP_WINDOW_MS = 1000 * 60 * 5; // 5 minutes
 
+// Dedicated IP rate limiter for private tracking links (allows reloads & shared Wi-Fi while blocking brute force)
+const privateAccessAttempts = new Map<string, { count: number; resetAt: number }>();
+const MAX_PRIVATE_ACCESS_ATTEMPTS = 60;
+const PRIVATE_ACCESS_WINDOW_MS = 1000 * 60 * 5; // 5 minutes
+
 function normalizeName(input: string): string {
   return input
     .trim()
@@ -627,9 +632,19 @@ function timingSafeStringEqual(a: string, b: string): boolean {
 }
 
 function timingSafeHexEqual(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
-  const bufA = Buffer.from(a, 'hex');
-  const bufB = Buffer.from(b, 'hex');
+  const cleanA = a.trim().toLowerCase();
+  const cleanB = b.trim().toLowerCase();
+  if (
+    !cleanA ||
+    cleanA.length !== cleanB.length ||
+    cleanA.length % 2 !== 0 ||
+    !/^[0-9a-f]+$/.test(cleanA) ||
+    !/^[0-9a-f]+$/.test(cleanB)
+  ) {
+    return false;
+  }
+  const bufA = Buffer.from(cleanA, 'hex');
+  const bufB = Buffer.from(cleanB, 'hex');
   if (bufA.length !== bufB.length) return false;
   return crypto.timingSafeEqual(bufA, bufB);
 }
@@ -639,10 +654,12 @@ function sha256Hex(value: string): string {
 }
 
 function verifyPaymentToken(token: string, storedHash: string): boolean {
-  if (!token || token.length < 10 || !storedHash) return false;
+  const cleanToken = token.trim();
+  const cleanHash = storedHash.trim().toLowerCase();
+  if (!cleanToken || cleanToken.length < 10 || !cleanHash) return false;
   return (
-    timingSafeHexEqual(sha256Hex(token), storedHash) ||
-    timingSafeHexEqual(hashToken(token), storedHash)
+    timingSafeHexEqual(sha256Hex(cleanToken), cleanHash) ||
+    timingSafeHexEqual(hashToken(cleanToken), cleanHash)
   );
 }
 
@@ -853,6 +870,22 @@ function checkLookupRateLimit(req: Request): boolean {
     return true;
   }
   if (entry.count >= MAX_LOOKUP_ATTEMPTS) return false;
+  entry.count += 1;
+  return true;
+}
+
+function checkPrivateAccessRateLimit(req: Request): boolean {
+  const ip = getClientIp(req);
+  const now = Date.now();
+  const entry = privateAccessAttempts.get(ip);
+  if (!entry || now > entry.resetAt) {
+    privateAccessAttempts.set(ip, {
+      count: 1,
+      resetAt: now + PRIVATE_ACCESS_WINDOW_MS,
+    });
+    return true;
+  }
+  if (entry.count >= MAX_PRIVATE_ACCESS_ATTEMPTS) return false;
   entry.count += 1;
   return true;
 }
@@ -1663,10 +1696,10 @@ async function startServer() {
     }
   });
 
-  // Secure individual private tracking link lookup (/pagamento?inscricao=<id>&chave=<token>)
-  // Validates the cryptographic athlete token against paymentTokenHash (never leaks phone or age)
+  // Secure individual private tracking link lookup (/#pagamento?inscricao=<id>&chave=<token>)
+  // Validates the cryptographic athlete token against paymentTokenHash (never leaks phone, age, CPF, or admin data)
   app.get('/api/payments/private-access', async (req: Request, res: Response) => {
-    if (!checkLookupRateLimit(req)) {
+    if (!checkPrivateAccessRateLimit(req)) {
       res.status(429).json({
         error: 'Muitas consultas em sequência. Aguarde alguns minutos e tente novamente.',
       });
@@ -1705,7 +1738,8 @@ async function startServer() {
       const qrSvg = staticPayload ? renderPixQrSvgData(staticPayload) : null;
       const qrDataUrl = staticPayload ? await renderPixQrDataUrl(staticPayload) : '';
 
-      res.setHeader('Cache-Control', 'no-store, private');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+      res.setHeader('Pragma', 'no-cache');
       res.json({
         ok: true,
         payment: {
@@ -2342,21 +2376,26 @@ async function startServer() {
       const tokenAuthorized = tokenQuery
         ? verifyPaymentToken(tokenQuery, found.paymentTokenHash)
         : false;
-      const refAuthorized = Boolean(
-        refQuery && found.paymentRef.toUpperCase() === refQuery,
-      );
+      const refAuthorized =
+        !tokenQuery &&
+        Boolean(
+          refQuery &&
+            timingSafeStringEqual(found.paymentRef.toUpperCase(), refQuery),
+        );
 
       if (!tokenAuthorized && !refAuthorized) {
         res.status(401).json({ error: 'Não autorizado para consultar esta inscrição.' });
         return;
       }
 
-      res.setHeader('Cache-Control', 'no-store, private');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+      res.setHeader('Pragma', 'no-cache');
       res.json({
         ok: true,
         paymentStatus: found.paymentStatus,
         statusCode: paymentStatusToApiCode(found.paymentStatus),
         registrationStatus: found.status,
+        amountCents: found.paymentAmountCents,
         paymentNotifiedAt: found.paymentNotifiedAt || null,
         paymentConfirmedAt: found.paymentConfirmedAt || null,
         paymentTransactionId: found.paymentTransactionId || null,
@@ -2405,9 +2444,12 @@ async function startServer() {
       const tokenAuthorized = tokenQuery
         ? verifyPaymentToken(tokenQuery, found.paymentTokenHash)
         : false;
-      const refAuthorized = Boolean(
-        refQuery && found.paymentRef.toUpperCase() === refQuery,
-      );
+      const refAuthorized =
+        !tokenQuery &&
+        Boolean(
+          refQuery &&
+            timingSafeStringEqual(found.paymentRef.toUpperCase(), refQuery),
+        );
 
       if (!tokenAuthorized && !refAuthorized) {
         res.status(401).json({ error: 'Acesso não autorizado a esta confirmação.' });
@@ -2425,7 +2467,8 @@ async function startServer() {
         return;
       }
 
-      res.setHeader('Cache-Control', 'no-store, private');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+      res.setHeader('Pragma', 'no-cache');
       res.json({
         ok: true,
         confirmation: {

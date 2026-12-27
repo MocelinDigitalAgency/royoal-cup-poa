@@ -272,3 +272,103 @@ export function buildPrivateConfirmationUrl(
   });
   return `${window.location.origin}/#confirmacao?${params.toString()}`;
 }
+
+export interface ParsedRoyalCupRoute {
+  view: 'home' | 'payment' | 'confirmation';
+  id: string;
+  token: string;
+  ref: string;
+  hasPrivateCredentials: boolean;
+}
+
+function safeDecodeQuerySource(raw: string): string {
+  if (!raw) return '';
+  let value = raw.replace(/&amp;/gi, '&');
+  if (/%3F|%26|%3D/i.test(value)) {
+    try {
+      value = decodeURIComponent(value);
+    } catch {
+      // Keep original string if percent-encoding is malformed
+    }
+  }
+  return value;
+}
+
+export function parseRoyalCupRoute(
+  loc?: Pick<Location, 'pathname' | 'search' | 'hash'>,
+): ParsedRoyalCupRoute {
+  const target =
+    loc ?? (typeof window !== 'undefined' ? window.location : null);
+  if (!target) {
+    return {
+      view: 'home',
+      id: '',
+      token: '',
+      ref: '',
+      hasPrivateCredentials: false,
+    };
+  }
+
+  const normalizedPath = (target.pathname || '/')
+    .replace(/\/+$/, '')
+    .toLowerCase();
+
+  const decodedHash = safeDecodeQuerySource(target.hash || '');
+  const hashWithoutPrefix = decodedHash.replace(/^#/, '');
+  const hashQuestionIdx = hashWithoutPrefix.indexOf('?');
+  const rawHashRoute =
+    hashQuestionIdx !== -1
+      ? hashWithoutPrefix.slice(0, hashQuestionIdx)
+      : hashWithoutPrefix;
+  const normalizedHashRoute = rawHashRoute
+    .replace(/^\/+/, '')
+    .replace(/\/+$/, '')
+    .toLowerCase();
+
+  const searchParams = new URLSearchParams(
+    safeDecodeQuerySource((target.search || '').replace(/^\?/, '')),
+  );
+  const hashParams =
+    hashQuestionIdx !== -1
+      ? new URLSearchParams(hashWithoutPrefix.slice(hashQuestionIdx + 1))
+      : new URLSearchParams();
+
+  const getParam = (keys: string[]): string => {
+    for (const key of keys) {
+      const fromHash = hashParams.get(key)?.trim();
+      if (fromHash) return fromHash;
+      const fromSearch = searchParams.get(key)?.trim();
+      if (fromSearch) return fromSearch;
+    }
+    return '';
+  };
+
+  const id = getParam(['inscricao', 'id']);
+  const token = getParam(['chave', 'token']);
+  const ref = getParam(['ref']);
+  const hasPrivateCredentials = Boolean(id && token);
+
+  const isConfirmationRoute =
+    normalizedPath === '/confirmacao' ||
+    normalizedHashRoute === 'confirmacao';
+  const isPaymentRoute =
+    normalizedPath === '/pagamento' ||
+    normalizedPath === '/acompanhar' ||
+    normalizedHashRoute === 'pagamento' ||
+    normalizedHashRoute === 'acompanhar';
+
+  let view: ParsedRoyalCupRoute['view'] = 'home';
+  if (isConfirmationRoute) {
+    view = 'confirmation';
+  } else if (isPaymentRoute || hasPrivateCredentials) {
+    view = 'payment';
+  }
+
+  return {
+    view,
+    id,
+    token,
+    ref,
+    hasPrivateCredentials,
+  };
+}

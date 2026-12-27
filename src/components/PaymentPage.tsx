@@ -84,8 +84,13 @@ interface PaymentPageProps {
   session: PaymentCheckoutSession | null;
   publicConfig: PublicPaymentConfig | null;
   organizationWhatsapp?: string;
+  privateLinkMode?: boolean;
   privateLinkLoading?: boolean;
   privateLinkError?: string;
+  privateLinkCanRetry?: boolean;
+  suppressAutoRedirect?: boolean;
+  onRetryPrivateLink?: () => void;
+  onExitPrivateLinkMode?: () => void;
   onSessionChange: (next: PaymentCheckoutSession | null) => void;
   onStatusUpdated: (
     registrationId: string,
@@ -133,8 +138,13 @@ export function PaymentPage({
   session,
   publicConfig,
   organizationWhatsapp = '',
+  privateLinkMode = false,
   privateLinkLoading = false,
   privateLinkError = '',
+  privateLinkCanRetry = false,
+  suppressAutoRedirect = false,
+  onRetryPrivateLink,
+  onExitPrivateLinkMode,
   onSessionChange,
   onStatusUpdated,
   onOpenConfirmation,
@@ -171,8 +181,12 @@ export function PaymentPage({
     useState<ReceiptUploadPayload | null>(null);
   const notifyFileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const [trackingDetailsOpen, setTrackingDetailsOpen] = useState(false);
+  const [trackingDetailsOpen, setTrackingDetailsOpen] = useState(() =>
+    Boolean(privateLinkMode),
+  );
   const [manualChecking, setManualChecking] = useState(false);
+  const [lastCheckedAt, setLastCheckedAt] = useState('');
+  const [manualCheckError, setManualCheckError] = useState('');
   const [redirectingToConfirmation, setRedirectingToConfirmation] =
     useState(false);
 
@@ -193,12 +207,6 @@ export function PaymentPage({
   const [lookupTeam, setLookupTeam] = useState('');
   const [lookingUp, setLookingUp] = useState(false);
   const [lookupError, setLookupError] = useState('');
-
-  // Track if this session was actively waiting on /pagamento before turning 'paid'
-  const prevStatusRef = useRef<{
-    regId: string | null;
-    status: PaymentStatus | null;
-  }>({ regId: null, status: null });
 
   const amountCents =
     session?.amountCents ??
@@ -456,30 +464,24 @@ export function PaymentPage({
     setRecoveryPayerName('');
     setRecoveryPayerBank('');
     setRecoveryOpen(false);
-    setTrackingDetailsOpen(false);
-  }, [session?.registrationId, session?.paymentStatus]);
+    setManualCheckError('');
+    setTrackingDetailsOpen(Boolean(privateLinkMode));
+  }, [session?.registrationId, session?.paymentStatus, privateLinkMode]);
 
-  // Automatic 2-second redirect to the exclusive Confirmation Page when status transitions live to 'paid'
+  // Automatic 2-second redirect to the exclusive Confirmation Page whenever payment is confirmed
+  // (both on live status transition and when opening/refreshing a private link of an already approved athlete),
+  // unless the athlete explicitly clicked "VER MINHA INSCRIÇÃO" from ConfirmationPage.
   useEffect(() => {
-    if (!open || !session) {
-      prevStatusRef.current = { regId: null, status: null };
+    const isApprovedPaid =
+      Boolean(open && session) &&
+      session?.paymentStatus === 'paid' &&
+      (session?.registrationStatus === 'approved' ||
+        session?.registrationStatus === undefined);
+
+    if (!isApprovedPaid || suppressAutoRedirect || !session) {
       setRedirectingToConfirmation(false);
       return;
     }
-
-    const prev = prevStatusRef.current;
-    const transitionedToPaid =
-      prev.regId === session.registrationId &&
-      prev.status !== null &&
-      prev.status !== 'paid' &&
-      session.paymentStatus === 'paid';
-
-    prevStatusRef.current = {
-      regId: session.registrationId,
-      status: session.paymentStatus,
-    };
-
-    if (!transitionedToPaid) return;
 
     setRedirectingToConfirmation(true);
     const timer = window.setTimeout(() => {
@@ -488,16 +490,22 @@ export function PaymentPage({
     }, APPROVAL_REDIRECT_DELAY_MS);
 
     return () => window.clearTimeout(timer);
-  }, [open, session, onOpenConfirmation]);
+  }, [open, session, suppressAutoRedirect, onOpenConfirmation]);
 
   const checkStatusOnce = useCallback(
     async (isManual = false) => {
       if (!session?.registrationId) return;
-      if (isManual) setManualChecking(true);
+      if (isManual) {
+        setManualChecking(true);
+        setManualCheckError('');
+      }
       try {
         const params = new URLSearchParams();
-        if (session.paymentToken) params.set('token', session.paymentToken);
-        if (session.refCode) params.set('ref', session.refCode);
+        if (session.paymentToken) {
+          params.set('token', session.paymentToken);
+        } else if (session.refCode) {
+          params.set('ref', session.refCode);
+        }
         const qs = params.toString();
         const res = await fetch(
           apiUrl(
@@ -505,8 +513,15 @@ export function PaymentPage({
           ),
           { cache: 'no-store' },
         );
-        if (!res.ok) return;
-        const data = (await res.json()) as {
+        if (!res.ok) {
+          if (isManual) {
+            setManualCheckError(
+              'Não foi possível consultar o status agora. Nova verificação automática em 10 segundos.',
+            );
+          }
+          return;
+        }
+        const data = (await res.json().catch(() => ({}))) as {
           ok?: boolean;
           paymentStatus?: PaymentStatus;
           registrationStatus?: RegistrationStatus;
@@ -520,7 +535,23 @@ export function PaymentPage({
           paymentRecoveryRequested?: boolean;
           paymentRecoveryRequestedAt?: string | null;
         };
-        if (!data.ok || !data.paymentStatus) return;
+        if (!data.ok || !data.paymentStatus) {
+          if (isManual) {
+            setManualCheckError(
+              'Resposta inesperada do servidor. Tentaremos novamente em 10 segundos.',
+            );
+          }
+          return;
+        }
+
+        setLastCheckedAt(
+          new Date().toLocaleTimeString('pt-BR', {
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
+          }),
+        );
+        setManualCheckError('');
 
         const changed =
           data.paymentStatus !== session.paymentStatus ||
@@ -555,7 +586,11 @@ export function PaymentPage({
           });
         }
       } catch {
-        // Ignore transient network errors and retry on next 10s poll
+        if (isManual) {
+          setManualCheckError(
+            'Erro de conexão ao verificar agora. Nova tentativa automática em 10 segundos.',
+          );
+        }
       } finally {
         if (isManual) setManualChecking(false);
       }
@@ -1023,32 +1058,59 @@ export function PaymentPage({
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-3 border-t border-gold-300/50 pt-4 text-xs text-obsidian-800">
-                  {privateTrackingUrl ? (
-                    <button
-                      type="button"
-                      onClick={() => handleCopy(privateTrackingUrl, 'link')}
-                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-gold-400 bg-ivory-100 px-3 py-1.5 text-[11px] font-bold text-gold-800 transition-colors hover:border-gold-600 hover:bg-white hover:text-obsidian-950"
-                    >
-                      {copied === 'link' ? (
-                        <>
-                          <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>Link privado copiado</span>
-                        </>
-                      ) : (
-                        <>
-                          <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>Copiar link privado de acompanhamento</span>
-                        </>
-                      )}
-                    </button>
-                  ) : (
-                    <span>
-                      Endereço permanente:{' '}
-                      <strong className="font-mono text-gold-800">
-                        /pagamento
-                      </strong>
-                    </span>
-                  )}
+                  <div className="flex flex-wrap items-center gap-3">
+                    {privateTrackingUrl ? (
+                      <button
+                        type="button"
+                        onClick={() => handleCopy(privateTrackingUrl, 'link')}
+                        className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-gold-400 bg-ivory-100 px-3 py-1.5 text-[11px] font-bold text-gold-800 transition-colors hover:border-gold-600 hover:bg-white hover:text-obsidian-950"
+                      >
+                        {copied === 'link' ? (
+                          <>
+                            <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Link privado copiado</span>
+                          </>
+                        ) : (
+                          <>
+                            <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Copiar link privado de acompanhamento</span>
+                          </>
+                        )}
+                      </button>
+                    ) : (
+                      <span>
+                        Endereço permanente:{' '}
+                        <strong className="font-mono text-gold-800">
+                          /pagamento
+                        </strong>
+                      </span>
+                    )}
+
+                    {privateLinkMode && paymentStatus === 'awaiting_payment' && (
+                      <button
+                        type="button"
+                        disabled={manualChecking}
+                        onClick={() => void checkStatusOnce(true)}
+                        className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-gold-300 bg-white px-3 py-1.5 text-[11px] font-bold text-obsidian-900 transition-colors hover:border-gold-600 hover:text-obsidian-950 disabled:opacity-60"
+                      >
+                        <RefreshCw
+                          className={`h-3.5 w-3.5 text-gold-700 ${manualChecking ? 'animate-spin' : ''}`}
+                          aria-hidden="true"
+                        />
+                        <span>
+                          {manualChecking ? 'Verificando...' : 'Verificar agora'}
+                        </span>
+                      </button>
+                    )}
+
+                    {privateLinkMode && paymentStatus === 'awaiting_payment' && (
+                      <span className="text-[11px] font-medium text-gold-800">
+                        Atualização automática a cada 10s
+                        {lastCheckedAt ? ` · ${lastCheckedAt}` : ''}
+                      </span>
+                    )}
+                  </div>
+
                   <button
                     type="button"
                     onClick={() => {
@@ -1060,6 +1122,87 @@ export function PaymentPage({
                     Consultar outro atleta
                   </button>
                 </div>
+                {privateLinkMode &&
+                  paymentStatus === 'awaiting_payment' &&
+                  manualCheckError && (
+                    <p
+                      role="alert"
+                      className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-900"
+                    >
+                      {manualCheckError}
+                    </p>
+                  )}
+              </div>
+            ) : privateLinkMode ? (
+              <div className="py-8 text-center space-y-5">
+                {privateLinkLoading ? (
+                  <div role="status" className="space-y-4">
+                    <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full border-2 border-gold-400 bg-ivory-100 text-gold-700">
+                      <RefreshCw
+                        className="h-7 w-7 animate-spin"
+                        aria-hidden="true"
+                      />
+                    </div>
+                    <div className="space-y-2">
+                      <p className="text-xs font-bold tracking-[0.14em] text-gold-700 uppercase">
+                        Acompanhamento individual · Link privado
+                      </p>
+                      <h2 className="font-display text-2xl font-bold text-obsidian-950">
+                        Carregando sua inscrição...
+                      </h2>
+                      <p className="mx-auto max-w-md text-sm text-obsidian-800">
+                        Validando sua chave privada e consultando o status
+                        atualizado diretamente no banco de dados oficial da
+                        Royal Cup POA.
+                      </p>
+                    </div>
+                  </div>
+                ) : (
+                  <div role="alert" className="space-y-5">
+                    <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full border-2 border-red-300 bg-red-50 text-red-600">
+                      <AlertCircle className="h-7 w-7" aria-hidden="true" />
+                    </div>
+                    <div className="space-y-2">
+                      <h2 className="font-display text-2xl font-bold text-obsidian-950">
+                        Não foi possível abrir este link privado
+                      </h2>
+                      <p className="mx-auto max-w-lg text-sm leading-relaxed text-obsidian-800">
+                        {privateLinkError ||
+                          'O link privado informado é inválido ou a inscrição não foi localizada no banco de dados.'}
+                      </p>
+                    </div>
+                    <div className="flex flex-col items-center justify-center gap-3 pt-1 sm:flex-row">
+                      {privateLinkCanRetry && onRetryPrivateLink && (
+                        <button
+                          type="button"
+                          onClick={onRetryPrivateLink}
+                          className="gold-metallic-btn inline-flex min-h-[46px] cursor-pointer items-center justify-center gap-2 rounded-lg px-6 py-2.5 text-xs font-bold tracking-[0.06em] whitespace-nowrap"
+                        >
+                          <RefreshCw className="h-4 w-4" aria-hidden="true" />
+                          <span>TENTAR NOVAMENTE</span>
+                        </button>
+                      )}
+                      {onExitPrivateLinkMode && (
+                        <button
+                          type="button"
+                          onClick={onExitPrivateLinkMode}
+                          className="gold-outline-btn inline-flex min-h-[46px] cursor-pointer items-center justify-center gap-2 rounded-lg px-6 py-2.5 text-xs font-bold tracking-[0.06em] whitespace-nowrap"
+                        >
+                          <Search className="h-4 w-4" aria-hidden="true" />
+                          <span>CONSULTAR MINHA INSCRIÇÃO</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={onBackToSite}
+                        className="inline-flex min-h-[46px] cursor-pointer items-center justify-center gap-2 rounded-lg border border-gold-300 bg-white px-5 py-2.5 text-xs font-bold tracking-[0.06em] text-obsidian-900 transition-colors hover:border-gold-600 whitespace-nowrap"
+                      >
+                        <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+                        <span>VOLTAR AO SITE</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             ) : (
               <div className="space-y-5">
@@ -1210,8 +1353,9 @@ export function PaymentPage({
           </section>
 
           {/* Conditional Body Below Upper Card */}
-          {session && paymentStatus === 'under_review' ? (
-            /* Requirement 4: Light-background centered confirmation of receipt submission (QR Code & form hidden) */
+          {!session && privateLinkMode ? null : session &&
+            paymentStatus === 'under_review' ? (
+            /* Requirement 4: Light-background centered confirmation & direct individual tracking view */
             <section
               role="status"
               aria-live="polite"
@@ -1223,7 +1367,9 @@ export function PaymentPage({
 
               <div className="space-y-3">
                 <h3 className="font-display text-2xl font-bold tracking-[0.04em] text-obsidian-950 uppercase sm:text-3xl">
-                  COMPROVANTE ENVIADO COM SUCESSO!
+                  {privateLinkMode
+                    ? 'ACOMPANHAMENTO DA INSCRIÇÃO'
+                    : 'COMPROVANTE ENVIADO COM SUCESSO!'}
                 </h3>
                 <div className="mx-auto max-w-lg space-y-2.5 text-sm leading-relaxed text-obsidian-800 sm:text-base">
                   <p className="font-semibold text-obsidian-950">
@@ -1255,18 +1401,20 @@ export function PaymentPage({
                 </p>
               )}
 
-              <div className="flex flex-col items-center justify-center gap-3 pt-1 sm:flex-row">
-                <button
-                  type="button"
-                  onClick={() => setTrackingDetailsOpen((curr) => !curr)}
-                  className="gold-metallic-btn inline-flex min-h-[48px] cursor-pointer items-center justify-center gap-2 rounded-lg px-7 py-3 text-xs font-bold tracking-[0.08em] whitespace-nowrap"
-                >
-                  <Search className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>ACOMPANHAR MINHA INSCRIÇÃO</span>
-                </button>
-              </div>
+              {!privateLinkMode && (
+                <div className="flex flex-col items-center justify-center gap-3 pt-1 sm:flex-row">
+                  <button
+                    type="button"
+                    onClick={() => setTrackingDetailsOpen((curr) => !curr)}
+                    className="gold-metallic-btn inline-flex min-h-[48px] cursor-pointer items-center justify-center gap-2 rounded-lg px-7 py-3 text-xs font-bold tracking-[0.08em] whitespace-nowrap"
+                  >
+                    <Search className="h-4 w-4 shrink-0" aria-hidden="true" />
+                    <span>ACOMPANHAR MINHA INSCRIÇÃO</span>
+                  </button>
+                </div>
+              )}
 
-              {trackingDetailsOpen && (
+              {(privateLinkMode || trackingDetailsOpen) && (
                 <div className="mx-auto max-w-lg rounded-xl border border-gold-300/80 bg-ivory-100/80 p-5 text-left space-y-4 animate-fade-slide">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <p className="text-xs font-bold tracking-[0.06em] text-gold-800 uppercase">
@@ -1276,7 +1424,7 @@ export function PaymentPage({
                       type="button"
                       disabled={manualChecking}
                       onClick={() => void checkStatusOnce(true)}
-                      className="inline-flex cursor-pointer items-center gap-1.5 text-xs font-bold text-gold-800 underline decoration-gold-400 underline-offset-4 hover:text-obsidian-950 disabled:opacity-60"
+                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-gold-400 bg-white px-3 py-1.5 text-xs font-bold text-gold-800 transition-colors hover:border-gold-600 hover:text-obsidian-950 disabled:opacity-60"
                     >
                       <RefreshCw
                         className={`h-3.5 w-3.5 ${manualChecking ? 'animate-spin' : ''}`}
@@ -1297,6 +1445,21 @@ export function PaymentPage({
                     </strong>{' '}
                     e você será redirecionado para sua confirmação oficial.
                   </p>
+
+                  {lastCheckedAt && (
+                    <p className="text-[11px] font-medium text-gold-800">
+                      Última verificação em tempo real: {lastCheckedAt}
+                    </p>
+                  )}
+
+                  {manualCheckError && (
+                    <p
+                      role="alert"
+                      className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-[11px] font-medium text-red-900"
+                    >
+                      {manualCheckError}
+                    </p>
+                  )}
 
                   {privateTrackingUrl && (
                     <div className="space-y-2 border-t border-gold-300/60 pt-3">
@@ -1600,14 +1763,41 @@ export function PaymentPage({
                 </form>
               )}
 
-              <div className="border-t border-gold-300/60 pt-4">
-                <p className="inline-flex items-center justify-center gap-2 text-xs font-medium text-gold-800">
-                  <RefreshCw
-                    className="h-3.5 w-3.5 animate-[spin_4s_linear_infinite] text-gold-600"
-                    aria-hidden="true"
-                  />
-                  <span>Atualização automática ativa a cada 10 segundos</span>
-                </p>
+              <div className="border-t border-gold-300/60 pt-4 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-center gap-3">
+                  <p className="inline-flex items-center justify-center gap-2 text-xs font-medium text-gold-800">
+                    <RefreshCw
+                      className="h-3.5 w-3.5 animate-[spin_4s_linear_infinite] text-gold-600"
+                      aria-hidden="true"
+                    />
+                    <span>
+                      Atualização automática ativa a cada 10 segundos
+                      {lastCheckedAt ? ` · ${lastCheckedAt}` : ''}
+                    </span>
+                  </p>
+                  <button
+                    type="button"
+                    disabled={manualChecking}
+                    onClick={() => void checkStatusOnce(true)}
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-gold-400 bg-white px-3 py-1.5 text-xs font-bold text-gold-800 transition-colors hover:border-gold-600 hover:text-obsidian-950 disabled:opacity-60"
+                  >
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${manualChecking ? 'animate-spin' : ''}`}
+                      aria-hidden="true"
+                    />
+                    <span>
+                      {manualChecking ? 'Verificando...' : 'Verificar agora'}
+                    </span>
+                  </button>
+                </div>
+                {manualCheckError && (
+                  <p
+                    role="alert"
+                    className="mx-auto max-w-md rounded-md border border-red-200 bg-red-50 px-3 py-2 text-[11px] font-medium text-red-900"
+                  >
+                    {manualCheckError}
+                  </p>
+                )}
               </div>
             </section>
           ) : session && paymentStatus === 'paid' ? (

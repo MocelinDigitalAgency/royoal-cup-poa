@@ -8,10 +8,20 @@
       (function () {
         var path = window.location.pathname || '/';
         var normalized = path.replace(/\/+$/, '').toLowerCase();
-        if (normalized === '/pagamento') {
-          window.location.replace('/#pagamento' + (window.location.search || ''));
+        var search = window.location.search || '';
+        var hash = window.location.hash || '';
+        var hashQueryIdx = hash.indexOf('?');
+        var effectiveQuery =
+          search || (hashQueryIdx !== -1 ? hash.slice(hashQueryIdx) : '');
+        if (normalized === '/pagamento' || normalized === '/acompanhar') {
+          window.location.replace('/#pagamento' + effectiveQuery);
         } else if (normalized === '/confirmacao') {
-          window.location.replace('/#confirmacao' + (window.location.search || ''));
+          window.location.replace('/#confirmacao' + effectiveQuery);
+        } else if (
+          effectiveQuery.indexOf('inscricao=') !== -1 &&
+          effectiveQuery.indexOf('chave=') !== -1
+        ) {
+          window.location.replace('/#pagamento' + effectiveQuery);
         } else {
           window.location.replace('/');
         }
