@@ -188,5 +188,83 @@ ALTER TABLE public.registrations
   ADD CONSTRAINT registrations_payment_status_check
   CHECK (payment_status IN ('awaiting_payment', 'under_review', 'paid', 'not_found'));
 
+-- ============================================================================
+-- Notificacoes Administrativas Privadas (EXCLUSIVO PARA OS 2 ADMINISTRADORES)
+-- Armazena contatos privados dos 2 administradores e o log de cada envio
+-- (e-mail + WhatsApp), com bloqueio total via RLS para clientes publicos
+-- e indice unico parcial para impedir notificacoes duplicadas.
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS public.admin_notification_settings (
+  id TEXT PRIMARY KEY DEFAULT 'default',
+  admin1_email TEXT NOT NULL DEFAULT '',
+  admin1_whatsapp TEXT NOT NULL DEFAULT '',
+  admin2_email TEXT NOT NULL DEFAULT '',
+  admin2_whatsapp TEXT NOT NULL DEFAULT '',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_by TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS public.admin_notification_logs (
+  id TEXT PRIMARY KEY,
+  dedup_key TEXT NOT NULL,
+  registration_id TEXT REFERENCES public.registrations(id) ON DELETE SET NULL,
+  event_type TEXT NOT NULL CHECK (event_type IN ('registration_created', 'receipt_attached', 'test')),
+  recipient_slot TEXT NOT NULL CHECK (recipient_slot IN ('admin1', 'admin2')),
+  channel TEXT NOT NULL CHECK (channel IN ('email', 'whatsapp')),
+  status TEXT NOT NULL CHECK (status IN ('pending', 'sent', 'failed')),
+  attempt_number INTEGER NOT NULL DEFAULT 1 CHECK (attempt_number >= 1),
+  provider TEXT NOT NULL DEFAULT '',
+  provider_message_id TEXT,
+  error_message TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  sent_at TIMESTAMPTZ
+);
+
+-- Atualizacao idempotente caso a tabela ja exista
+ALTER TABLE public.admin_notification_logs
+  ADD COLUMN IF NOT EXISTS attempt_number INTEGER NOT NULL DEFAULT 1;
+
+CREATE INDEX IF NOT EXISTS idx_admin_notification_logs_created_at
+  ON public.admin_notification_logs (created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_admin_notification_logs_registration_id
+  ON public.admin_notification_logs (registration_id);
+
+CREATE INDEX IF NOT EXISTS idx_admin_notification_logs_retry_lookup
+  ON public.admin_notification_logs (status, created_at DESC)
+  WHERE event_type <> 'test';
+
+-- Impede envio duplicado para o mesmo evento/inscricao/administrador/canal
+-- enquanto permite reenvio seguro de notificacoes com status = 'failed'
+CREATE UNIQUE INDEX IF NOT EXISTS idx_admin_notification_logs_unique_dedup
+  ON public.admin_notification_logs (dedup_key)
+  WHERE event_type <> 'test' AND status IN ('pending', 'sent');
+
+ALTER TABLE public.admin_notification_settings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.admin_notification_settings FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.admin_notification_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.admin_notification_logs FORCE ROW LEVEL SECURITY;
+
+REVOKE ALL ON TABLE public.admin_notification_settings FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON TABLE public.admin_notification_logs FROM PUBLIC, anon, authenticated;
+
+DROP POLICY IF EXISTS "deny_client_access_admin_notification_settings" ON public.admin_notification_settings;
+CREATE POLICY "deny_client_access_admin_notification_settings"
+  ON public.admin_notification_settings
+  AS RESTRICTIVE
+  FOR ALL
+  TO anon, authenticated
+  USING (false)
+  WITH CHECK (false);
+
+DROP POLICY IF EXISTS "deny_client_access_admin_notification_logs" ON public.admin_notification_logs;
+CREATE POLICY "deny_client_access_admin_notification_logs"
+  ON public.admin_notification_logs
+  AS RESTRICTIVE
+  FOR ALL
+  TO anon, authenticated
+  USING (false)
+  WITH CHECK (false);
+
 -- Atualiza o cache de schema do PostgREST imediatamente
 NOTIFY pgrst, 'reload schema';

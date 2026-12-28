@@ -12,6 +12,8 @@ services:
     envVars:
       - key: NODE_ENV
         value: production
+      - key: BACKEND_ONLY
+        value: "true"
       - key: SUPABASE_URL
         sync: false
       - key: SUPABASE_SERVICE_ROLE_KEY
@@ -28,3 +30,19 @@ services:
         generateValue: true
       - key: ALLOWED_ORIGINS
         value: https://royalcupoa.com.br,https://www.royalcupoa.com.br
+      - key: PUBLIC_SITE_URL
+        value: https://royalcupoa.com.br
+      - key: NOTIFICATION_FUNCTION_SECRET
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: NOTIFICATION_FROM_EMAIL
+        sync: false
+      - key: WHATSAPP_ACCESS_TOKEN
+        sync: false
+      - key: WHATSAPP_PHONE_NUMBER_ID
+        sync: false
+      - key: WHATSAPP_TEMPLATE_NAME
+        sync: false
+      - key: WHATSAPP_TEMPLATE_LANG
+        value: pt_BR

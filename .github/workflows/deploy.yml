@@ -41,10 +41,18 @@ jobs:
       - name: Build static frontend for GitHub Pages
         env:
           VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL }}
-        run: npm run build
+        run: |
+          if [ -z "$VITE_API_BASE_URL" ]; then
+            echo "::warning::VITE_API_BASE_URL nao configurada nas Repository Variables do GitHub. Configure a URL do backend no Render."
+          fi
+          npm run build
 
-      - name: Preserve custom domain CNAME
-        run: echo "royalcupoa.com.br" > dist/CNAME
+      - name: Preserve custom domain CNAME and SPA assets
+        run: |
+          echo "royalcupoa.com.br" > dist/CNAME
+          touch dist/.nojekyll
+          test -f dist/index.html
+          test -f dist/404.html
 
       - name: Setup Pages
         uses: actions/configure-pages@v5

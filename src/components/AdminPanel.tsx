@@ -3,6 +3,7 @@ import {
   AlertCircle,
   Award,
   BarChart3,
+  Bell,
   Building2,
   Calendar,
   Check,
@@ -75,6 +76,7 @@ import {
 } from '../lib/validation';
 import { RoyalLogo } from './RoyalLogo';
 import { AdminAuthGate } from './admin/AdminAuthGate';
+import { AdminNotificationsTab } from './admin/AdminNotificationsTab';
 import { apiUrl } from '../lib/api';
 
 interface AdminPanelProps {
@@ -96,6 +98,7 @@ type AdminTab =
   | 'matches'
   | 'awards'
   | 'notices'
+  | 'notifications'
   | 'settings';
 
 type PaymentQueueSubTab =
@@ -1892,6 +1895,7 @@ export function AdminPanel({
     { id: 'matches', label: 'Jogos e Placares', icon: Calendar },
     { id: 'awards', label: 'Premiações', icon: Award },
     { id: 'notices', label: 'Avisos', icon: Megaphone },
+    { id: 'notifications', label: 'Notificações', icon: Bell },
     { id: 'settings', label: 'Regulamento e Contato', icon: FileText },
   ];
 
@@ -4671,6 +4675,12 @@ export function AdminPanel({
                 </div>
               </div>
             </div>
+          )}
+          {activeTab === 'notifications' && sessionToken && (
+            <AdminNotificationsTab
+              sessionToken={sessionToken}
+              onToast={showToast}
+            />
           )}
         </div>
 

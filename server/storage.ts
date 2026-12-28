@@ -104,6 +104,39 @@ export interface ServerSiteSettings {
   kickoffUpdatedBy: string;
 }
 
+export interface ServerAdminNotificationSettings {
+  admin1Email: string;
+  admin1Whatsapp: string;
+  admin2Email: string;
+  admin2Whatsapp: string;
+  updatedAt: string;
+  updatedBy: string;
+}
+
+export type NotificationEventTypeServer =
+  | 'registration_created'
+  | 'receipt_attached'
+  | 'test';
+
+export type NotificationRecipientSlotServer = 'admin1' | 'admin2';
+export type NotificationChannelServer = 'email' | 'whatsapp';
+export type NotificationDeliveryStatusServer = 'pending' | 'sent' | 'failed';
+
+export interface ServerAdminNotificationLog {
+  id: string;
+  dedupKey: string;
+  registrationId?: string | null;
+  eventType: NotificationEventTypeServer;
+  recipientSlot: NotificationRecipientSlotServer;
+  channel: NotificationChannelServer;
+  status: NotificationDeliveryStatusServer;
+  provider: string;
+  providerMessageId?: string | null;
+  errorMessage?: string | null;
+  createdAt: string;
+  sentAt?: string | null;
+}
+
 export interface ValidatedReceiptPayload {
   buffer: Buffer;
   mime: 'image/jpeg' | 'image/png' | 'image/webp' | 'application/pdf';
@@ -316,6 +349,14 @@ export function createRoyalCupStorage(options: {
   const settingsPath = path.resolve(
     options.rootDir,
     '.royal-cup-settings.json',
+  );
+  const adminNotificationSettingsPath = path.resolve(
+    options.rootDir,
+    '.royal-cup-admin-notifications.json',
+  );
+  const adminNotificationLogsPath = path.resolve(
+    options.rootDir,
+    '.royal-cup-admin-notification-logs.json',
   );
   const receiptsDir = path.resolve(options.rootDir, '.royal-cup-receipts');
 
@@ -1038,6 +1079,353 @@ export function createRoyalCupStorage(options: {
         throw new StorageUnavailableError(
           'Falha ao salvar configuração de pagamento no banco de dados.',
         );
+      }
+    },
+
+    getSupabaseEdgeConfig(): { supabaseUrl: string; serviceRoleKey: string } | null {
+      if (!supabaseUrl || !supabaseServiceKey) return null;
+      return { supabaseUrl, serviceRoleKey: supabaseServiceKey };
+    },
+
+    async readAdminNotificationSettings(): Promise<ServerAdminNotificationSettings> {
+      const empty: ServerAdminNotificationSettings = {
+        admin1Email: '',
+        admin1Whatsapp: '',
+        admin2Email: '',
+        admin2Whatsapp: '',
+        updatedAt: '',
+        updatedBy: '',
+      };
+
+      const readLocal = (): ServerAdminNotificationSettings => {
+        try {
+          if (!fs.existsSync(adminNotificationSettingsPath)) return empty;
+          const raw = fs.readFileSync(adminNotificationSettingsPath, 'utf8');
+          const parsed = JSON.parse(raw) as Partial<ServerAdminNotificationSettings>;
+          return {
+            admin1Email: String(parsed.admin1Email ?? '').trim(),
+            admin1Whatsapp: String(parsed.admin1Whatsapp ?? '').trim(),
+            admin2Email: String(parsed.admin2Email ?? '').trim(),
+            admin2Whatsapp: String(parsed.admin2Whatsapp ?? '').trim(),
+            updatedAt: String(parsed.updatedAt ?? ''),
+            updatedBy: String(parsed.updatedBy ?? ''),
+          };
+        } catch {
+          return empty;
+        }
+      };
+
+      if (mode === 'unconfigured') return empty;
+      if (mode === 'local-dev') return readLocal();
+
+      try {
+        const { data, error } = await supabase!
+          .from('admin_notification_settings')
+          .select(
+            'admin1_email, admin1_whatsapp, admin2_email, admin2_whatsapp, updated_at, updated_by',
+          )
+          .eq('id', 'default')
+          .maybeSingle();
+        if (error) {
+          if (isMissingTableError(error) && !options.isProduction) {
+            return readLocal();
+          }
+          return empty;
+        }
+        if (!data) return empty;
+        const row = data as {
+          admin1_email?: string;
+          admin1_whatsapp?: string;
+          admin2_email?: string;
+          admin2_whatsapp?: string;
+          updated_at?: string;
+          updated_by?: string;
+        };
+        return {
+          admin1Email: String(row.admin1_email ?? '').trim(),
+          admin1Whatsapp: String(row.admin1_whatsapp ?? '').trim(),
+          admin2Email: String(row.admin2_email ?? '').trim(),
+          admin2Whatsapp: String(row.admin2_whatsapp ?? '').trim(),
+          updatedAt: String(row.updated_at ?? ''),
+          updatedBy: String(row.updated_by ?? ''),
+        };
+      } catch {
+        return empty;
+      }
+    },
+
+    async writeAdminNotificationSettings(
+      settings: ServerAdminNotificationSettings,
+    ): Promise<void> {
+      requireConfigured();
+
+      const writeLocal = () => {
+        fs.writeFileSync(
+          adminNotificationSettingsPath,
+          JSON.stringify(settings, null, 2),
+          { mode: 0o600, encoding: 'utf8' },
+        );
+      };
+
+      if (mode === 'local-dev') {
+        writeLocal();
+        return;
+      }
+
+      const { error } = await supabase!
+        .from('admin_notification_settings')
+        .upsert(
+          {
+            id: 'default',
+            admin1_email: settings.admin1Email,
+            admin1_whatsapp: settings.admin1Whatsapp,
+            admin2_email: settings.admin2Email,
+            admin2_whatsapp: settings.admin2Whatsapp,
+            updated_at: settings.updatedAt || new Date().toISOString(),
+            updated_by: settings.updatedBy,
+          },
+          { onConflict: 'id' },
+        );
+      if (error) {
+        if (isMissingTableError(error)) {
+          if (!options.isProduction) {
+            writeLocal();
+            return;
+          }
+          throw new StorageUnavailableError(
+            'As tabelas de notificação do Supabase ainda não foram criadas. Execute o supabase/schema.sql atualizado no SQL Editor do Supabase.',
+          );
+        }
+        throw new StorageUnavailableError(
+          'Falha ao salvar configurações privadas de notificação no Supabase.',
+        );
+      }
+    },
+
+    async reserveNotificationLog(entry: {
+      id: string;
+      dedupKey: string;
+      registrationId?: string | null;
+      eventType: NotificationEventTypeServer;
+      recipientSlot: NotificationRecipientSlotServer;
+      channel: NotificationChannelServer;
+      provider: string;
+      createdAt: string;
+    }): Promise<{ reserved: boolean; duplicate: boolean }> {
+      const readLocalLogs = (): ServerAdminNotificationLog[] => {
+        try {
+          if (!fs.existsSync(adminNotificationLogsPath)) return [];
+          const raw = fs.readFileSync(adminNotificationLogsPath, 'utf8');
+          const parsed = JSON.parse(raw) as unknown;
+          return Array.isArray(parsed)
+            ? (parsed as ServerAdminNotificationLog[])
+            : [];
+        } catch {
+          return [];
+        }
+      };
+
+      const writeLocalLogs = (list: ServerAdminNotificationLog[]) => {
+        fs.writeFileSync(
+          adminNotificationLogsPath,
+          JSON.stringify(list.slice(0, 200), null, 2),
+          { mode: 0o600, encoding: 'utf8' },
+        );
+      };
+
+      const reserveLocal = (): { reserved: boolean; duplicate: boolean } => {
+        const list = readLocalLogs();
+        if (entry.eventType !== 'test') {
+          const alreadyExists = list.some(
+            (item) =>
+              item.dedupKey === entry.dedupKey &&
+              (item.status === 'pending' || item.status === 'sent'),
+          );
+          if (alreadyExists) {
+            return { reserved: false, duplicate: true };
+          }
+        }
+        writeLocalLogs([
+          {
+            ...entry,
+            status: 'pending',
+            providerMessageId: null,
+            errorMessage: null,
+            sentAt: null,
+          },
+          ...list,
+        ]);
+        return { reserved: true, duplicate: false };
+      };
+
+      if (mode === 'unconfigured') {
+        return { reserved: false, duplicate: false };
+      }
+      if (mode === 'local-dev') {
+        return reserveLocal();
+      }
+
+      const { error } = await supabase!
+        .from('admin_notification_logs')
+        .insert({
+          id: entry.id,
+          dedup_key: entry.dedupKey,
+          registration_id:
+            entry.eventType === 'test' ? null : entry.registrationId ?? null,
+          event_type: entry.eventType,
+          recipient_slot: entry.recipientSlot,
+          channel: entry.channel,
+          status: 'pending',
+          provider: entry.provider,
+          created_at: entry.createdAt,
+        });
+
+      if (error) {
+        if (error.code === '23505') {
+          return { reserved: false, duplicate: true };
+        }
+        if (isMissingTableError(error) && !options.isProduction) {
+          return reserveLocal();
+        }
+        return { reserved: false, duplicate: false };
+      }
+
+      return { reserved: true, duplicate: false };
+    },
+
+    async finalizeNotificationLog(
+      id: string,
+      update: {
+        status: 'sent' | 'failed';
+        providerMessageId?: string | null;
+        errorMessage?: string | null;
+        sentAt?: string | null;
+      },
+    ): Promise<void> {
+      const finalizeLocal = () => {
+        try {
+          if (!fs.existsSync(adminNotificationLogsPath)) return;
+          const raw = fs.readFileSync(adminNotificationLogsPath, 'utf8');
+          const parsed = JSON.parse(raw) as ServerAdminNotificationLog[];
+          if (!Array.isArray(parsed)) return;
+          const next = parsed.map((item) =>
+            item.id === id
+              ? {
+                  ...item,
+                  status: update.status,
+                  providerMessageId: update.providerMessageId ?? null,
+                  errorMessage: update.errorMessage ?? null,
+                  sentAt: update.sentAt ?? null,
+                }
+              : item,
+          );
+          fs.writeFileSync(
+            adminNotificationLogsPath,
+            JSON.stringify(next.slice(0, 200), null, 2),
+            { mode: 0o600, encoding: 'utf8' },
+          );
+        } catch {
+          // Best-effort log update
+        }
+      };
+
+      if (mode === 'unconfigured') return;
+      if (mode === 'local-dev') {
+        finalizeLocal();
+        return;
+      }
+
+      try {
+        const { error } = await supabase!
+          .from('admin_notification_logs')
+          .update({
+            status: update.status,
+            provider_message_id: update.providerMessageId ?? null,
+            error_message: update.errorMessage
+              ? update.errorMessage.slice(0, 300)
+              : null,
+            sent_at: update.sentAt ?? null,
+          })
+          .eq('id', id);
+        if (error && isMissingTableError(error) && !options.isProduction) {
+          finalizeLocal();
+        }
+      } catch {
+        // Best-effort log update
+      }
+    },
+
+    async listAdminNotificationLogs(
+      limit = 40,
+    ): Promise<ServerAdminNotificationLog[]> {
+      const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+      const readLocalLogs = (): ServerAdminNotificationLog[] => {
+        try {
+          if (!fs.existsSync(adminNotificationLogsPath)) return [];
+          const raw = fs.readFileSync(adminNotificationLogsPath, 'utf8');
+          const parsed = JSON.parse(raw) as unknown;
+          return Array.isArray(parsed)
+            ? (parsed as ServerAdminNotificationLog[]).slice(0, safeLimit)
+            : [];
+        } catch {
+          return [];
+        }
+      };
+
+      if (mode === 'unconfigured') return [];
+      if (mode === 'local-dev') return readLocalLogs();
+
+      try {
+        const { data, error } = await supabase!
+          .from('admin_notification_logs')
+          .select(
+            'id, dedup_key, registration_id, event_type, recipient_slot, channel, status, provider, provider_message_id, error_message, created_at, sent_at',
+          )
+          .order('created_at', { ascending: false })
+          .limit(safeLimit);
+        if (error) {
+          if (isMissingTableError(error) && !options.isProduction) {
+            return readLocalLogs();
+          }
+          return [];
+        }
+        return (
+          (data as {
+            id: string;
+            dedup_key: string;
+            registration_id: string | null;
+            event_type: string;
+            recipient_slot: string;
+            channel: string;
+            status: string;
+            provider: string;
+            provider_message_id: string | null;
+            error_message: string | null;
+            created_at: string;
+            sent_at: string | null;
+          }[]) ?? []
+        ).map((row) => ({
+          id: String(row.id),
+          dedupKey: String(row.dedup_key),
+          registrationId: row.registration_id,
+          eventType:
+            row.event_type === 'receipt_attached' || row.event_type === 'test'
+              ? row.event_type
+              : 'registration_created',
+          recipientSlot: row.recipient_slot === 'admin2' ? 'admin2' : 'admin1',
+          channel: row.channel === 'whatsapp' ? 'whatsapp' : 'email',
+          status:
+            row.status === 'sent' || row.status === 'failed'
+              ? row.status
+              : 'pending',
+          provider: String(row.provider ?? ''),
+          providerMessageId: row.provider_message_id,
+          errorMessage: row.error_message,
+          createdAt: String(row.created_at),
+          sentAt: row.sent_at,
+        }));
+      } catch {
+        return [];
       }
     },
   };

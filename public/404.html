@@ -13,10 +13,27 @@
         var hashQueryIdx = hash.indexOf('?');
         var effectiveQuery =
           search || (hashQueryIdx !== -1 ? hash.slice(hashQueryIdx) : '');
+
+        var sectionRoutes = {
+          '/inicio': 'inicio',
+          '/sobre': 'sobre',
+          '/inscricoes': 'inscricoes',
+          '/equipes': 'equipes',
+          '/classificacao': 'classificacao',
+          '/jogos': 'jogos',
+          '/premiacao': 'premiacao',
+          '/regulamento': 'regulamento',
+          '/contato': 'contato',
+        };
+
         if (normalized === '/pagamento' || normalized === '/acompanhar') {
           window.location.replace('/#pagamento' + effectiveQuery);
         } else if (normalized === '/confirmacao') {
           window.location.replace('/#confirmacao' + effectiveQuery);
+        } else if (normalized === '/organizacao') {
+          window.location.replace('/#/organizacao');
+        } else if (sectionRoutes[normalized]) {
+          window.location.replace('/#' + sectionRoutes[normalized]);
         } else if (
           effectiveQuery.indexOf('inscricao=') !== -1 &&
           effectiveQuery.indexOf('chave=') !== -1

@@ -17,6 +17,13 @@ import {
   type ServerSiteSettings,
   type ValidatedReceiptPayload,
 } from './server/storage.ts';
+import {
+  dispatchAdminNotification,
+  getNotificationRuntimeStatus,
+  isValidNotificationEmail,
+  normalizeWhatsAppDigits,
+  resolvePublicAdminPanelUrl,
+} from './server/notifications.ts';
 
 dotenv.config();
 
@@ -943,6 +950,7 @@ async function startServer() {
         'Access-Control-Allow-Headers',
         'Content-Type,Authorization,X-Master-Token',
       );
+      res.setHeader('Access-Control-Max-Age', '86400');
       if (req.method === 'OPTIONS') {
         res.status(204).end();
         return;
@@ -966,6 +974,16 @@ async function startServer() {
       return;
     }
     defaultJsonParser(req, res, next);
+  });
+
+  // Ultra-lightweight liveness / wake-up probe (zero database overhead)
+  app.get('/api/ping', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      service: 'royal-cup-poa-api',
+      timestamp: new Date().toISOString(),
+    });
   });
 
   // Healthcheck endpoint for Render & Supabase database connectivity verification
@@ -1910,6 +1928,21 @@ async function startServer() {
 
       await storage.insertRegistration(entry);
 
+      // Disparo assincrono e nao-bloqueante EXCLUSIVO para os 2 administradores
+      void dispatchAdminNotification(storage, {
+        eventType: 'registration_created',
+        registrationId: entry.id,
+        athleteName: entry.fullName,
+        teamName: entry.teamName,
+        jerseyNumber: entry.jerseyNumber,
+        protocol: entry.paymentRef,
+        createdAtIso: entry.createdAt,
+        paymentStatusLabel: 'Pendente de conferência',
+        adminPanelUrl: resolvePublicAdminPanelUrl(),
+      }).catch(() => {
+        // Falha de envio jamais impede a inscricao do atleta
+      });
+
       const pixConfigured = Boolean(
         paymentCfg.cnpjKey && isValidCnpjServer(paymentCfg.cnpjKey),
       );
@@ -2161,6 +2194,23 @@ async function startServer() {
       };
       await storage.updateRegistration(updated);
 
+      // Envia nova notificacao privada apenas se o comprovante ainda nao havia sido enviado
+      if (!current.hasReceipt) {
+        void dispatchAdminNotification(storage, {
+          eventType: 'receipt_attached',
+          registrationId: updated.id,
+          athleteName: updated.fullName,
+          teamName: updated.teamName,
+          jerseyNumber: updated.jerseyNumber,
+          protocol: updated.paymentRef,
+          createdAtIso: now,
+          paymentStatusLabel: 'Pendente de conferência',
+          adminPanelUrl: resolvePublicAdminPanelUrl(),
+        }).catch(() => {
+          // Falha de envio jamais bloqueia o envio do comprovante
+        });
+      }
+
       res.json({
         ok: true,
         paymentStatus: 'under_review',
@@ -2341,6 +2391,22 @@ async function startServer() {
         }),
       };
       await storage.updateRegistration(updated);
+
+      if (!current.hasReceipt) {
+        void dispatchAdminNotification(storage, {
+          eventType: 'receipt_attached',
+          registrationId: updated.id,
+          athleteName: updated.fullName,
+          teamName: updated.teamName,
+          jerseyNumber: updated.jerseyNumber,
+          protocol: updated.paymentRef,
+          createdAtIso: now,
+          paymentStatusLabel: 'Pendente de conferência',
+          adminPanelUrl: resolvePublicAdminPanelUrl(),
+        }).catch(() => {
+          // Falha de envio jamais bloqueia o envio do comprovante
+        });
+      }
 
       res.json({
         ok: true,
@@ -2870,6 +2936,181 @@ async function startServer() {
     }
   });
 
+  // Private Admin Notification Settings & Delivery Audit (STRICTLY AUTHENTICATED ADMINS ONLY)
+  app.get('/api/admin/notifications/settings', async (req: Request, res: Response) => {
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'Sessão inválida ou expirada.' });
+      return;
+    }
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const [settings, logs, runtime] = await Promise.all([
+        storage.readAdminNotificationSettings(),
+        storage.listAdminNotificationLogs(30),
+        getNotificationRuntimeStatus(storage, { forceRefresh: true }),
+      ]);
+      res.json({
+        ok: true,
+        settings,
+        runtime,
+        logs,
+      });
+    } catch (err) {
+      handleStorageError(err, res);
+    }
+  });
+
+  app.put('/api/admin/notifications/settings', async (req: Request, res: Response) => {
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'Sessão inválida ou expirada.' });
+      return;
+    }
+    try {
+      const body = (req.body ?? {}) as {
+        admin1Email?: unknown;
+        admin1Whatsapp?: unknown;
+        admin2Email?: unknown;
+        admin2Whatsapp?: unknown;
+      };
+
+      const admin1Email =
+        typeof body.admin1Email === 'string' ? body.admin1Email.trim().slice(0, 160) : '';
+      const admin1Whatsapp =
+        typeof body.admin1Whatsapp === 'string'
+          ? body.admin1Whatsapp.trim().slice(0, 32)
+          : '';
+      const admin2Email =
+        typeof body.admin2Email === 'string' ? body.admin2Email.trim().slice(0, 160) : '';
+      const admin2Whatsapp =
+        typeof body.admin2Whatsapp === 'string'
+          ? body.admin2Whatsapp.trim().slice(0, 32)
+          : '';
+
+      if (admin1Email && !isValidNotificationEmail(admin1Email)) {
+        res.status(400).json({ error: 'Informe um e-mail válido para o Administrador 1.' });
+        return;
+      }
+      if (admin2Email && !isValidNotificationEmail(admin2Email)) {
+        res.status(400).json({ error: 'Informe um e-mail válido para o Administrador 2.' });
+        return;
+      }
+      if (admin1Whatsapp && !normalizeWhatsAppDigits(admin1Whatsapp)) {
+        res.status(400).json({
+          error: 'Informe um WhatsApp válido com DDD para o Administrador 1 (ex.: (51) 99999-9999).',
+        });
+        return;
+      }
+      if (admin2Whatsapp && !normalizeWhatsAppDigits(admin2Whatsapp)) {
+        res.status(400).json({
+          error: 'Informe um WhatsApp válido com DDD para o Administrador 2 (ex.: (51) 99999-9999).',
+        });
+        return;
+      }
+
+      const nextSettings = {
+        admin1Email,
+        admin1Whatsapp,
+        admin2Email,
+        admin2Whatsapp,
+        updatedAt: new Date().toISOString(),
+        updatedBy: session.displayName,
+      };
+      await storage.writeAdminNotificationSettings(nextSettings);
+      const runtime = await getNotificationRuntimeStatus(storage);
+
+      res.json({
+        ok: true,
+        settings: nextSettings,
+        runtime,
+      });
+    } catch (err) {
+      handleStorageError(err, res);
+    }
+  });
+
+  app.post('/api/admin/notifications/test', async (req: Request, res: Response) => {
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'Sessão inválida ou expirada.' });
+      return;
+    }
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const body = (req.body ?? {}) as { targetSlot?: unknown };
+      const targetSlot =
+        body.targetSlot === 'admin1' || body.targetSlot === 'admin2'
+          ? body.targetSlot
+          : 'all';
+
+      const settings = await storage.readAdminNotificationSettings();
+      const hasAdmin1 = Boolean(settings.admin1Email || settings.admin1Whatsapp);
+      const hasAdmin2 = Boolean(settings.admin2Email || settings.admin2Whatsapp);
+      const hasTargetContact =
+        targetSlot === 'admin1'
+          ? hasAdmin1
+          : targetSlot === 'admin2'
+            ? hasAdmin2
+            : hasAdmin1 || hasAdmin2;
+
+      if (!hasTargetContact) {
+        res.status(400).json({
+          error:
+            targetSlot === 'admin1'
+              ? 'Preencha e salve pelo menos um e-mail ou WhatsApp do Administrador 1 antes de testar.'
+              : targetSlot === 'admin2'
+                ? 'Preencha e salve pelo menos um e-mail ou WhatsApp do Administrador 2 antes de testar.'
+                : 'Cadastre e salve pelo menos um e-mail ou WhatsApp de administrador antes de testar as notificações.',
+        });
+        return;
+      }
+
+      const dispatch = await dispatchAdminNotification(storage, {
+        eventType: 'test',
+        targetSlot,
+        athleteName: 'Atleta Teste (Verificação Interna)',
+        teamName: 'Equipe Teste Royal Cup POA',
+        jerseyNumber: 10,
+        protocol: 'RC-TESTE-0001',
+        createdAtIso: new Date().toISOString(),
+        paymentStatusLabel: 'Pendente de conferência',
+        adminPanelUrl: resolvePublicAdminPanelUrl(),
+        triggeredBy: session.displayName,
+      });
+
+      const [logs, runtime] = await Promise.all([
+        storage.listAdminNotificationLogs(30),
+        getNotificationRuntimeStatus(storage, { forceRefresh: true }),
+      ]);
+      res.json({
+        ok: true,
+        transport: dispatch.transport,
+        results: dispatch.results,
+        edgeError: dispatch.edgeError,
+        runtime,
+        logs,
+      });
+    } catch (err) {
+      handleStorageError(err, res);
+    }
+  });
+
+  app.get('/api/admin/notifications/logs', async (req: Request, res: Response) => {
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'Sessão inválida ou expirada.' });
+      return;
+    }
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const logs = await storage.listAdminNotificationLogs(40);
+      res.json({ ok: true, logs });
+    } catch (err) {
+      handleStorageError(err, res);
+    }
+  });
+
   app.delete('/api/admin/registrations/:id', async (req: Request, res: Response) => {
     const session = getAuthenticatedSession(req);
     if (!session) {
@@ -2893,19 +3134,40 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
+    const backendOnly = process.env.BACKEND_ONLY === 'true';
     const distDir = path.resolve(ROOT_DIR, 'dist');
-    const hasBuiltFrontend = fs.existsSync(path.join(distDir, 'index.html'));
+    const hasBuiltFrontend =
+      !backendOnly && fs.existsSync(path.join(distDir, 'index.html'));
     if (hasBuiltFrontend) {
-      app.use(express.static(distDir));
+      app.use(
+        '/assets',
+        express.static(path.join(distDir, 'assets'), {
+          maxAge: '1y',
+          immutable: true,
+        }),
+      );
+      app.use(
+        express.static(distDir, {
+          setHeaders(res, filePath) {
+            if (filePath.endsWith('.html')) {
+              res.setHeader('Cache-Control', 'no-cache');
+            }
+          },
+        }),
+      );
       app.get('*', (_req: Request, res: Response) => {
+        res.setHeader('Cache-Control', 'no-cache');
         res.sendFile(path.join(distDir, 'index.html'));
       });
     } else {
       // Backend-only deployment mode on Render (frontend hosted separately on GitHub Pages)
       app.get('/', (_req: Request, res: Response) => {
+        res.setHeader('Cache-Control', 'no-store');
         res.json({
           ok: true,
           service: 'royal-cup-poa-api',
+          frontend: 'https://royalcupoa.com.br',
+          ping: '/api/ping',
           health: '/api/health',
         });
       });

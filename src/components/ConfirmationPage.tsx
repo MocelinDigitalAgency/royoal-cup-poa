@@ -30,7 +30,9 @@ interface ConfirmationPageProps {
   open: boolean;
   loading: boolean;
   error: string;
+  canRetry?: boolean;
   data: VerifiedConfirmationData | null;
+  onRetry?: () => void;
   onViewRegistration: () => void;
   onBackHome: () => void;
 }
@@ -66,7 +68,9 @@ export function ConfirmationPage({
   open,
   loading,
   error,
+  canRetry = false,
   data,
+  onRetry,
   onViewRegistration,
   onBackHome,
 }: ConfirmationPageProps) {
@@ -163,10 +167,24 @@ export function ConfirmationPage({
                 </p>
               </div>
               <div className="flex flex-col justify-center gap-3 pt-2 sm:flex-row">
+                {canRetry && onRetry && (
+                  <button
+                    type="button"
+                    onClick={onRetry}
+                    className="gold-metallic-btn inline-flex min-h-[46px] cursor-pointer items-center justify-center gap-2 rounded-xl px-6 py-3 text-xs font-bold tracking-[0.06em] whitespace-nowrap"
+                  >
+                    <RefreshCw className="h-4 w-4" aria-hidden="true" />
+                    <span>TENTAR NOVAMENTE</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={onViewRegistration}
-                  className="gold-metallic-btn inline-flex min-h-[46px] cursor-pointer items-center justify-center gap-2 rounded-xl px-6 py-3 text-xs font-bold tracking-[0.06em] whitespace-nowrap"
+                  className={
+                    canRetry && onRetry
+                      ? 'inline-flex min-h-[46px] cursor-pointer items-center justify-center gap-2 rounded-xl border border-[#D4A63B]/45 bg-transparent px-6 py-3 text-xs font-bold tracking-[0.06em] text-gold-200 transition-colors hover:border-[#D4A63B] hover:bg-white/5 whitespace-nowrap'
+                      : 'gold-metallic-btn inline-flex min-h-[46px] cursor-pointer items-center justify-center gap-2 rounded-xl px-6 py-3 text-xs font-bold tracking-[0.06em] whitespace-nowrap'
+                  }
                 >
                   <FileCheck2 className="h-4 w-4" aria-hidden="true" />
                   <span>CONSULTAR MINHA INSCRIÇÃO</span>

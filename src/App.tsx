@@ -17,7 +17,12 @@ import {
   saveDatabase,
   sortNotices,
 } from './lib/storage';
-import { apiUrl } from './lib/api';
+import {
+  fetchApiJson,
+  loadCachedPaymentConfig,
+  saveCachedPaymentConfig,
+  warmUpBackend,
+} from './lib/api';
 import { parseRoyalCupRoute } from './lib/payment';
 import { Header } from './components/Header';
 import { HeroSection } from './components/HeroSection';
@@ -60,9 +65,27 @@ export default function App() {
     () => initialRoute.view === 'confirmation',
   );
   const [confirmationError, setConfirmationError] = useState('');
+  const [confirmationCanRetry, setConfirmationCanRetry] = useState(false);
+  const [confirmationParams, setConfirmationParams] = useState<{
+    id: string;
+    token?: string;
+    ref?: string;
+  } | null>(() =>
+    initialRoute.view === 'confirmation' &&
+    initialRoute.id &&
+    (initialRoute.token || initialRoute.ref)
+      ? {
+          id: initialRoute.id,
+          token: initialRoute.token || undefined,
+          ref: initialRoute.ref || undefined,
+        }
+      : null,
+  );
   const [confirmationData, setConfirmationData] =
     useState<VerifiedConfirmationData | null>(null);
-  const [paymentConfig, setPaymentConfig] = useState<PublicPaymentConfig | null>(null);
+  const [paymentConfig, setPaymentConfig] = useState<PublicPaymentConfig | null>(
+    () => loadCachedPaymentConfig(),
+  );
   const [paymentSession, setPaymentSession] = useState<PaymentCheckoutSession | null>(null);
   const [privateLinkMode, setPrivateLinkMode] = useState(
     () => initialRoute.view === 'payment' && initialRoute.hasPrivateCredentials,
@@ -83,6 +106,7 @@ export default function App() {
   const [suppressAutoRedirect, setSuppressAutoRedirect] = useState(false);
   const [centerTab, setCenterTab] = useState<CenterTab>('standings');
   const privateLinkReqIdRef = useRef(0);
+  const confirmationReqIdRef = useRef(0);
 
   // Discreet 5-tap counter on the footer emblem
   const tapCounterRef = useRef<{ count: number; lastTap: number }>({
@@ -110,59 +134,64 @@ export default function App() {
   }, [openHiddenAdmin]);
 
   const loadPaymentConfig = useCallback(async () => {
-    try {
-      const res = await fetch(apiUrl('/api/payment/config'), { cache: 'no-store' });
-      if (!res.ok) return;
-      const data = (await res.json()) as PublicPaymentConfig;
-      setPaymentConfig(data);
-    } catch {
-      // Keep default R$ 40,00 fallback display when offline
-    }
+    const result = await fetchApiJson<PublicPaymentConfig>(
+      '/api/payment/config',
+      {
+        retryDelaysMs: [1500, 3000, 5000, 7000],
+        timeoutMs: 12000,
+      },
+    );
+    if (!result.ok || !result.data) return;
+    setPaymentConfig(result.data);
+    saveCachedPaymentConfig(result.data);
   }, []);
 
   const loadSiteSettings = useCallback(async () => {
-    try {
-      const res = await fetch(apiUrl('/api/settings'), { cache: 'no-store' });
-      if (!res.ok) return;
-      const data = (await res.json()) as {
-        ok?: boolean;
-        settings?: Partial<RoyalCupDatabase['settings']>;
-      };
-      if (!data.ok || !data.settings || Object.keys(data.settings).length === 0) {
-        return;
-      }
-      const nextServer = data.settings;
-      const next: RoyalCupDatabase = {
-        ...dbRef.current,
-        settings: {
-          ...dbRef.current.settings,
-          ...nextServer,
-          whatsappNumber:
-            nextServer.whatsappNumber?.trim() ||
-            dbRef.current.settings.whatsappNumber?.trim() ||
-            DEFAULT_OFFICIAL_WHATSAPP,
-          instagramHandle:
-            nextServer.instagramHandle?.trim() ||
-            dbRef.current.settings.instagramHandle?.trim() ||
-            DEFAULT_OFFICIAL_INSTAGRAM,
-          contactEmail:
-            nextServer.contactEmail?.trim() ||
-            dbRef.current.settings.contactEmail?.trim() ||
-            DEFAULT_OFFICIAL_EMAIL,
-          regulationArticles: Array.isArray(nextServer.regulationArticles)
-            ? nextServer.regulationArticles
-            : dbRef.current.settings.regulationArticles,
-        },
-      };
-      saveDatabase(next);
-      dbRef.current = next;
-      setDb(next);
-    } catch {
-      // Keep cached local settings when offline
+    const result = await fetchApiJson<{
+      ok?: boolean;
+      settings?: Partial<RoyalCupDatabase['settings']>;
+    }>('/api/settings', {
+      retryDelaysMs: [1500, 3000, 5000, 7000],
+      timeoutMs: 12000,
+    });
+    if (
+      !result.ok ||
+      !result.data?.ok ||
+      !result.data.settings ||
+      Object.keys(result.data.settings).length === 0
+    ) {
+      return;
     }
+    const nextServer = result.data.settings;
+    const next: RoyalCupDatabase = {
+      ...dbRef.current,
+      settings: {
+        ...dbRef.current.settings,
+        ...nextServer,
+        whatsappNumber:
+          nextServer.whatsappNumber?.trim() ||
+          dbRef.current.settings.whatsappNumber?.trim() ||
+          DEFAULT_OFFICIAL_WHATSAPP,
+        instagramHandle:
+          nextServer.instagramHandle?.trim() ||
+          dbRef.current.settings.instagramHandle?.trim() ||
+          DEFAULT_OFFICIAL_INSTAGRAM,
+        contactEmail:
+          nextServer.contactEmail?.trim() ||
+          dbRef.current.settings.contactEmail?.trim() ||
+          DEFAULT_OFFICIAL_EMAIL,
+        regulationArticles: Array.isArray(nextServer.regulationArticles)
+          ? nextServer.regulationArticles
+          : dbRef.current.settings.regulationArticles,
+      },
+    };
+    saveDatabase(next);
+    dbRef.current = next;
+    setDb(next);
   }, []);
 
   useEffect(() => {
+    warmUpBackend();
     void loadPaymentConfig();
     void loadSiteSettings();
   }, [loadPaymentConfig, loadSiteSettings]);
@@ -178,126 +207,91 @@ export default function App() {
       );
 
       const params = new URLSearchParams({ id: regId, token });
-      const endpoint = apiUrl(`/api/payments/private-access?${params.toString()}`);
-      const retryDelaysMs = [2000, 3500];
+      const result = await fetchApiJson<{
+        ok?: boolean;
+        error?: string;
+        payment?: PaymentCheckoutSession;
+      }>(`/api/payments/private-access?${params.toString()}`, {
+        retryDelaysMs: [1500, 2500, 4000, 5000, 6000, 7000, 8000],
+        timeoutMs: 12000,
+        isCancelled: () => reqId !== privateLinkReqIdRef.current,
+      });
 
-      for (let attempt = 0; attempt <= retryDelaysMs.length; attempt += 1) {
-        try {
-          const res = await fetch(endpoint, { cache: 'no-store' });
-          const rawText = await res.text();
-          let data: {
-            ok?: boolean;
-            error?: string;
-            payment?: PaymentCheckoutSession;
-          } = {};
-          let parsedJson = false;
-          try {
-            if (rawText) {
-              data = JSON.parse(rawText) as typeof data;
-              parsedJson = true;
-            }
-          } catch {
-            parsedJson = false;
-          }
+      if (result.cancelled || reqId !== privateLinkReqIdRef.current) return;
 
-          if (reqId !== privateLinkReqIdRef.current) return;
-
-          if (res.ok && parsedJson && data.ok && data.payment) {
-            setPaymentSession(data.payment);
-            setPrivateLinkError('');
-            setPrivateLinkCanRetry(false);
-            setPrivateLinkLoading(false);
-            return;
-          }
-
-          // Retry transient server wake-up (5xx / non-JSON gateway response on Render)
-          const isTransient = res.status >= 500 || !parsedJson;
-          if (isTransient && attempt < retryDelaysMs.length) {
-            await new Promise((resolve) =>
-              window.setTimeout(resolve, retryDelaysMs[attempt]),
-            );
-            if (reqId !== privateLinkReqIdRef.current) return;
-            continue;
-          }
-
-          setPaymentSession(null);
-          setPrivateLinkCanRetry(isTransient);
-          setPrivateLinkError(
-            (parsedJson && data.error) ||
-              (isTransient
-                ? 'O servidor oficial está inicializando ou temporariamente indisponível. Clique em "Tentar novamente" em alguns segundos.'
-                : 'Link privado de acompanhamento inválido ou inscrição não localizada.'),
-          );
-          setPrivateLinkLoading(false);
-          return;
-        } catch {
-          if (reqId !== privateLinkReqIdRef.current) return;
-          if (attempt < retryDelaysMs.length) {
-            await new Promise((resolve) =>
-              window.setTimeout(resolve, retryDelaysMs[attempt]),
-            );
-            if (reqId !== privateLinkReqIdRef.current) return;
-            continue;
-          }
-          setPaymentSession(null);
-          setPrivateLinkCanRetry(true);
-          setPrivateLinkError(
-            'Erro de conexão ao consultar sua inscrição no servidor oficial. Verifique sua internet e clique em "Tentar novamente".',
-          );
-          setPrivateLinkLoading(false);
-          return;
-        }
+      if (result.ok && result.data?.ok && result.data.payment) {
+        setPaymentSession(result.data.payment);
+        setPrivateLinkError('');
+        setPrivateLinkCanRetry(false);
+        setPrivateLinkLoading(false);
+        return;
       }
+
+      setPaymentSession(null);
+      setPrivateLinkCanRetry(result.isTransient);
+      setPrivateLinkError(
+        result.data?.error ||
+          (result.isTransient
+            ? 'O servidor oficial está finalizando a inicialização ou temporariamente indisponível. Clique em "Tentar novamente" em alguns segundos.'
+            : 'Link privado de acompanhamento inválido ou inscrição não localizada.'),
+      );
+      setPrivateLinkLoading(false);
     },
     [],
   );
 
   const loadVerifiedConfirmation = useCallback(
     async (regId: string, creds: { token?: string; ref?: string }) => {
+      const reqId = ++confirmationReqIdRef.current;
       setConfirmationLoading(true);
       setConfirmationError('');
+      setConfirmationCanRetry(false);
       setConfirmationData(null);
-      try {
-        const params = new URLSearchParams();
-        if (creds.token) params.set('token', creds.token);
-        else if (creds.ref) params.set('ref', creds.ref);
-        const res = await fetch(
-          apiUrl(
-            `/api/payments/${encodeURIComponent(regId)}/confirmation?${params.toString()}`,
-          ),
-          { cache: 'no-store' },
-        );
-        const data = (await res.json().catch(() => ({}))) as {
-          ok?: boolean;
-          error?: string;
-          confirmation?: VerifiedConfirmationData;
-        };
-        if (
-          !res.ok ||
-          !data.ok ||
-          !data.confirmation ||
-          data.confirmation.paymentStatus !== 'paid' ||
-          data.confirmation.registrationStatus !== 'approved'
-        ) {
-          setConfirmationError(
-            data.error ||
-              'Esta página de confirmação só é exibida para inscrições efetivamente aprovadas no banco de dados.',
-          );
-          setConfirmationData(null);
-          return;
-        }
-        setConfirmationData({
-          ...data.confirmation,
-          paymentToken: creds.token || data.confirmation.paymentToken,
-        });
-      } catch {
+
+      const params = new URLSearchParams();
+      if (creds.token) params.set('token', creds.token);
+      else if (creds.ref) params.set('ref', creds.ref);
+
+      const result = await fetchApiJson<{
+        ok?: boolean;
+        error?: string;
+        confirmation?: VerifiedConfirmationData;
+      }>(
+        `/api/payments/${encodeURIComponent(regId)}/confirmation?${params.toString()}`,
+        {
+          retryDelaysMs: [1500, 2500, 4000, 5000, 6000, 7000, 8000],
+          timeoutMs: 12000,
+          isCancelled: () => reqId !== confirmationReqIdRef.current,
+        },
+      );
+
+      if (result.cancelled || reqId !== confirmationReqIdRef.current) return;
+
+      if (
+        !result.ok ||
+        !result.data?.ok ||
+        !result.data.confirmation ||
+        result.data.confirmation.paymentStatus !== 'paid' ||
+        result.data.confirmation.registrationStatus !== 'approved'
+      ) {
+        setConfirmationCanRetry(result.isTransient);
         setConfirmationError(
-          'Erro de conexão ao validar a confirmação da sua inscrição. Tente novamente.',
+          result.data?.error ||
+            (result.isTransient
+              ? 'O servidor oficial está inicializando ou temporariamente indisponível. Clique em "Tentar novamente" em alguns segundos.'
+              : 'Esta página de confirmação só é exibida para inscrições efetivamente aprovadas no banco de dados.'),
         );
         setConfirmationData(null);
-      } finally {
         setConfirmationLoading(false);
+        return;
       }
+
+      setConfirmationCanRetry(false);
+      setConfirmationData({
+        ...result.data.confirmation,
+        paymentToken: creds.token || result.data.confirmation.paymentToken,
+      });
+      setConfirmationLoading(false);
     },
     [],
   );
@@ -318,18 +312,28 @@ export default function App() {
         setSuppressAutoRedirect(false);
         setConfirmationOpen(true);
         if (route.id && (route.token || route.ref)) {
+          const nextParams = {
+            id: route.id,
+            token: route.token || undefined,
+            ref: route.ref || undefined,
+          };
+          setConfirmationParams(nextParams);
           void loadVerifiedConfirmation(route.id, {
             token: route.token || undefined,
             ref: route.ref || undefined,
           });
         } else {
+          confirmationReqIdRef.current += 1;
+          setConfirmationParams(null);
           setConfirmationData(null);
           setConfirmationLoading(false);
+          setConfirmationCanRetry(false);
           setConfirmationError(
             'A página de confirmação requer um link válido de inscrição já aprovada pela organização.',
           );
         }
       } else if (route.view === 'payment') {
+        confirmationReqIdRef.current += 1;
         setConfirmationOpen(false);
         setPaymentOpen(true);
         if (route.hasPrivateCredentials) {
@@ -363,6 +367,7 @@ export default function App() {
         }
       } else {
         privateLinkReqIdRef.current += 1;
+        confirmationReqIdRef.current += 1;
         setPaymentOpen(false);
         setConfirmationOpen(false);
         setPrivateLinkMode(false);
@@ -379,6 +384,27 @@ export default function App() {
         setCenterTab('standings');
       } else if (hash === '#/organizacao' || hash === '#organizacao') {
         setAdminOpen(true);
+      }
+
+      // Preserve the current section anchor on hard refresh (Ctrl + Shift + R)
+      const normalizedAnchor = hash.replace(/^#/, '').toLowerCase();
+      const knownAnchors = new Set([
+        'inicio',
+        'sobre',
+        'inscricoes',
+        'equipes',
+        'classificacao',
+        'jogos',
+        'premiacao',
+        'regulamento',
+        'contato',
+      ]);
+      if (route.view === 'home' && knownAnchors.has(normalizedAnchor)) {
+        const targetId =
+          normalizedAnchor === 'jogos' ? 'classificacao' : normalizedAnchor;
+        window.requestAnimationFrame(() => {
+          document.getElementById(targetId)?.scrollIntoView({ behavior: 'auto' });
+        });
       }
     };
     syncLocation();
@@ -489,6 +515,14 @@ export default function App() {
     void loadPrivateAccessSession(privateLinkParams.id, privateLinkParams.token);
   }, [loadPrivateAccessSession, privateLinkParams]);
 
+  const handleRetryConfirmation = useCallback(() => {
+    if (!confirmationParams) return;
+    void loadVerifiedConfirmation(confirmationParams.id, {
+      token: confirmationParams.token,
+      ref: confirmationParams.ref,
+    });
+  }, [confirmationParams, loadVerifiedConfirmation]);
+
   const handleGoToRegistrationFromPayment = useCallback(() => {
     privateLinkReqIdRef.current += 1;
     setPaymentOpen(false);
@@ -509,6 +543,11 @@ export default function App() {
       setPaymentOpen(false);
       setSuppressAutoRedirect(false);
       setConfirmationOpen(true);
+      setConfirmationParams({
+        id: sess.registrationId,
+        token: sess.paymentToken,
+        ref: sess.refCode,
+      });
       const params = new URLSearchParams({ inscricao: sess.registrationId });
       if (sess.paymentToken) {
         params.set('chave', sess.paymentToken);
@@ -697,59 +736,57 @@ export default function App() {
       acceptedRegulation: boolean;
       acceptedPrivacy: boolean;
     }): Promise<{ ok: boolean; error?: string }> => {
-      try {
-        const response = await fetch(apiUrl('/api/registrations'), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(data),
-        });
-        const rawText = await response.text();
-        let payload: {
-          ok?: boolean;
-          error?: string;
-          registration?: {
-            id: string;
-            teamName: string;
-            jerseyNumber: number;
-            status: 'pending';
-            paymentStatus: PaymentStatus;
-            paymentAmountCents: number;
-            paymentRef: string;
-            createdAt: string;
-          };
-          payment?: {
-            registrationId: string;
-            paymentToken: string;
-            refCode: string;
-            amountCents: number;
-            paymentStatus: PaymentStatus;
-            pixConfigured: boolean;
-            pixPayload: string;
-            qrSvg?: QrSvgData | null;
-            qrDataUrl?: string;
-            pixMode?: 'static' | 'dynamic';
-            cnpjFormatted: string;
-            merchantName: string;
-            merchantCity: string;
-            bankName: string;
-            debitCardEnabled?: boolean;
-            checkoutUrl: string;
-          };
-        } = {};
-        try {
-          payload = rawText ? (JSON.parse(rawText) as typeof payload) : {};
-        } catch {
-          payload = {};
-        }
+      const result = await fetchApiJson<{
+        ok?: boolean;
+        error?: string;
+        registration?: {
+          id: string;
+          teamName: string;
+          jerseyNumber: number;
+          status: 'pending';
+          paymentStatus: PaymentStatus;
+          paymentAmountCents: number;
+          paymentRef: string;
+          createdAt: string;
+        };
+        payment?: {
+          registrationId: string;
+          paymentToken: string;
+          refCode: string;
+          amountCents: number;
+          paymentStatus: PaymentStatus;
+          pixConfigured: boolean;
+          pixPayload: string;
+          qrSvg?: QrSvgData | null;
+          qrDataUrl?: string;
+          pixMode?: 'static' | 'dynamic';
+          cnpjFormatted: string;
+          merchantName: string;
+          merchantCity: string;
+          bankName: string;
+          debitCardEnabled?: boolean;
+          checkoutUrl: string;
+        };
+      }>('/api/registrations', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(data),
+        retryDelaysMs: [2000, 3500, 5000],
+        timeoutMs: 18000,
+        retryGatewayOnly: true,
+      });
 
-        if (!response.ok || !payload.ok || !payload.registration) {
-          return {
-            ok: false,
-            error:
-              payload.error ||
-              'Não foi possível enviar sua inscrição para a organização.',
-          };
-        }
+      const payload = result.data ?? {};
+      if (!result.ok || !payload.ok || !payload.registration) {
+        return {
+          ok: false,
+          error:
+            payload.error ||
+            (result.isTransient
+              ? 'O servidor oficial está inicializando no momento. Aguarde alguns segundos e clique em enviar novamente.'
+              : 'Não foi possível enviar sua inscrição para a organização.'),
+        };
+      }
 
         const saved = payload.registration;
         updateDb((prev) => {
@@ -814,12 +851,6 @@ export default function App() {
         }
 
         return { ok: true };
-      } catch {
-        return {
-          ok: false,
-          error: 'Erro de conexão com o servidor. Tente novamente.',
-        };
-      }
     },
     [safePushUrl, updateDb],
   );
@@ -915,7 +946,9 @@ export default function App() {
         open={confirmationOpen}
         loading={confirmationLoading}
         error={confirmationError}
+        canRetry={confirmationCanRetry}
         data={confirmationData}
+        onRetry={handleRetryConfirmation}
         onViewRegistration={handleViewRegistrationFromConfirmation}
         onBackHome={handleBackHomeFromConfirmation}
       />
