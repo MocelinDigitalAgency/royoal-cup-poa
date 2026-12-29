@@ -16,28 +16,53 @@ export interface NotificationStorageAdapter {
     id: string;
     dedupKey: string;
     registrationId?: string | null;
+    championshipId?: string | null;
+    championshipName?: string | null;
+    athleteName?: string | null;
     eventType: NotificationEventTypeServer;
     recipientSlot: NotificationRecipientSlotServer;
     channel: NotificationChannelServer;
     provider: string;
     createdAt: string;
   }): Promise<{ reserved: boolean; duplicate: boolean }>;
+  recordUnconfiguredNotificationLog?(entry: {
+    id: string;
+    dedupKey: string;
+    registrationId?: string | null;
+    championshipId?: string | null;
+    championshipName?: string | null;
+    athleteName?: string | null;
+    eventType: NotificationEventTypeServer;
+    recipientSlot: NotificationRecipientSlotServer;
+    channel: NotificationChannelServer;
+    provider: string;
+    errorMessage: string;
+    createdAt: string;
+  }): Promise<void>;
   finalizeNotificationLog(
     id: string,
     update: {
-      status: 'sent' | 'failed';
+      status: 'sent' | 'failed' | 'unconfigured';
       providerMessageId?: string | null;
       errorMessage?: string | null;
       sentAt?: string | null;
     },
   ): Promise<void>;
   listAdminNotificationLogs(limit?: number): Promise<ServerAdminNotificationLog[]>;
+  findRegistrationById?(id: string): Promise<{
+    assignedAdminSlot?: NotificationRecipientSlotServer;
+    championshipId?: string;
+  } | null>;
 }
 
 export interface AdminNotificationTriggerPayload {
   eventType: NotificationEventTypeServer;
   targetSlot?: NotificationTargetSlotFilter;
+  channelFilter?: NotificationChannelServer;
+  dedupSuffix?: string;
   registrationId?: string;
+  championshipId?: string;
+  championshipName?: string;
   athleteName: string;
   teamName: string;
   jerseyNumber: number | string;
@@ -419,23 +444,35 @@ function buildMessageContent(payload: AdminNotificationTriggerPayload): {
   const heading =
     payload.eventType === 'receipt_attached'
       ? '🚨 COMPROVANTE ANEXADO — ROYAL CUP POA'
-      : payload.eventType === 'test'
-        ? '🚨 TESTE DE NOTIFICAÇÃO — ROYAL CUP POA'
-        : '🚨 NOVA INSCRIÇÃO — ROYAL CUP POA';
+      : payload.eventType === 'payment_updated'
+        ? '💳 ATUALIZAÇÃO DE PAGAMENTO — ROYAL CUP POA'
+        : payload.eventType === 'registration_confirmed'
+          ? '✅ INSCRIÇÃO CONFIRMADA — ROYAL CUP POA'
+          : payload.eventType === 'test'
+            ? '🚨 TESTE DE NOTIFICAÇÃO — ROYAL CUP POA'
+            : '🚨 NOVA INSCRIÇÃO — ROYAL CUP POA';
 
   const intro =
     payload.eventType === 'receipt_attached'
-      ? 'Um atleta anexou o comprovante Pix e a inscrição está aguardando conferência administrativa.'
-      : payload.eventType === 'test'
-        ? 'Esta é uma notificação de teste privada enviada exclusivamente aos administradores cadastrados.'
-        : 'Uma nova inscrição está aguardando conferência administrativa.';
+      ? 'Um atleta sob sua responsabilidade anexou o comprovante Pix e aguarda conferência administrativa.'
+      : payload.eventType === 'payment_updated'
+        ? 'O status de pagamento de um atleta sob sua responsabilidade foi atualizado no painel administrativo.'
+        : payload.eventType === 'registration_confirmed'
+          ? 'A inscrição de um atleta sob sua responsabilidade foi confirmada na edição atual.'
+          : payload.eventType === 'test'
+            ? 'Esta é uma notificação de teste privada enviada exclusivamente aos administradores cadastrados (não altera a ordem de distribuição).'
+            : 'Uma nova inscrição foi atribuída a você pela distribuição alternada e está aguardando conferência administrativa.';
 
   const subject =
     payload.eventType === 'receipt_attached'
       ? `Comprovante Pix anexado — ${payload.athleteName} (${payload.protocol}) | Royal Cup POA`
-      : payload.eventType === 'test'
-        ? 'Teste de Notificações Privadas — Royal Cup POA'
-        : `Nova inscrição aguardando conferência — ${payload.athleteName} (${payload.protocol}) | Royal Cup POA`;
+      : payload.eventType === 'payment_updated'
+        ? `Atualização de pagamento — ${payload.athleteName} (${payload.protocol}) | Royal Cup POA`
+        : payload.eventType === 'registration_confirmed'
+          ? `Inscrição confirmada — ${payload.athleteName} (${payload.protocol}) | Royal Cup POA`
+          : payload.eventType === 'test'
+            ? 'Teste de Notificações Privadas — Royal Cup POA'
+            : `Nova inscrição aguardando conferência — ${payload.athleteName} (${payload.protocol}) | Royal Cup POA`;
 
   const plainText = [
     heading,
@@ -716,7 +753,51 @@ export async function dispatchAdminNotification(
   edgeError?: string;
 }> {
   try {
-    const edgeAttempt = await tryInvokeSupabaseEdgeFunction(storage, payload);
+    // Regra de exclusividade Round Robin: eventos reais de inscricao SEMPRE obedecem ao
+    // administrador responsavel persistido na inscricao (nunca aos dois administradores).
+    let resolvedSlot: NotificationRecipientSlotServer | null = null;
+    let resolvedChampionshipId = payload.championshipId;
+    if (
+      payload.eventType !== 'test' &&
+      payload.registrationId &&
+      typeof storage.findRegistrationById === 'function'
+    ) {
+      const persisted = await storage
+        .findRegistrationById(payload.registrationId)
+        .catch(() => null);
+      if (
+        persisted?.assignedAdminSlot === 'admin1' ||
+        persisted?.assignedAdminSlot === 'admin2'
+      ) {
+        resolvedSlot = persisted.assignedAdminSlot;
+      }
+      if (!resolvedChampionshipId && persisted?.championshipId) {
+        resolvedChampionshipId = persisted.championshipId;
+      }
+    }
+
+    const enforcedTargetSlot: NotificationTargetSlotFilter =
+      payload.eventType === 'test'
+        ? payload.targetSlot === 'admin1' || payload.targetSlot === 'admin2'
+          ? payload.targetSlot
+          : 'all'
+        : resolvedSlot
+          ? resolvedSlot
+          : payload.targetSlot === 'admin2'
+            ? 'admin2'
+            : 'admin1';
+
+    const scopedPayload: AdminNotificationTriggerPayload = {
+      ...payload,
+      championshipId: resolvedChampionshipId,
+      targetSlot: enforcedTargetSlot,
+      adminPanelUrl: payload.adminPanelUrl || resolvePublicAdminPanelUrl(),
+    };
+
+    const edgeAttempt = await tryInvokeSupabaseEdgeFunction(
+      storage,
+      scopedPayload,
+    );
     if (edgeAttempt.handled && edgeAttempt.results) {
       return {
         transport: 'supabase-edge-function',
@@ -725,10 +806,6 @@ export async function dispatchAdminNotification(
     }
 
     const settings = await storage.readAdminNotificationSettings();
-    const targetSlot: NotificationTargetSlotFilter =
-      payload.targetSlot === 'admin1' || payload.targetSlot === 'admin2'
-        ? payload.targetSlot
-        : 'all';
 
     const allRecipients: {
       slot: NotificationRecipientSlotServer;
@@ -748,20 +825,18 @@ export async function dispatchAdminNotification(
     ];
 
     const recipients = allRecipients.filter(
-      (r) => targetSlot === 'all' || r.slot === targetSlot,
+      (r) => enforcedTargetSlot === 'all' || r.slot === enforcedTargetSlot,
     );
 
-    const enrichedPayload: AdminNotificationTriggerPayload = {
-      ...payload,
-      targetSlot,
-      adminPanelUrl: payload.adminPanelUrl || resolvePublicAdminPanelUrl(),
-    };
-    const { subject, plainText, html } = buildMessageContent(enrichedPayload);
+    const { subject, plainText, html } = buildMessageContent(scopedPayload);
     const results: NotificationDeliveryResult[] = [];
-    const regId = payload.registrationId?.trim() || null;
+    const regId = scopedPayload.registrationId?.trim() || null;
+    const suffixPart = scopedPayload.dedupSuffix
+      ? `:${scopedPayload.dedupSuffix.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32)}`
+      : '';
 
     for (const recipient of recipients) {
-      const channelTasks: { channel: NotificationChannelServer; target: string }[] = [
+      const allChannelTasks: { channel: NotificationChannelServer; target: string }[] = [
         {
           channel: 'email',
           target: isValidNotificationEmail(recipient.email) ? recipient.email : '',
@@ -771,33 +846,61 @@ export async function dispatchAdminNotification(
           target: recipient.whatsappDigits,
         },
       ];
+      const channelTasks = allChannelTasks.filter(
+        (task) =>
+          !scopedPayload.channelFilter ||
+          task.channel === scopedPayload.channelFilter,
+      );
 
       for (const task of channelTasks) {
         const provider =
           task.channel === 'email' ? 'resend-backend' : 'whatsapp-cloud-backend';
 
+        const dedupKey =
+          scopedPayload.eventType === 'test'
+            ? `test:${Date.now()}:${crypto.randomBytes(4).toString('hex')}:${recipient.slot}:${task.channel}`
+            : `reg:${regId || scopedPayload.protocol}:${scopedPayload.eventType}${suffixPart}:${recipient.slot}:${task.channel}`;
+
         if (!task.target) {
+          const msg =
+            task.channel === 'email'
+              ? 'E-mail do administrador responsável não configurado.'
+              : 'WhatsApp do administrador responsável não configurado.';
+          if (storage.recordUnconfiguredNotificationLog) {
+            await storage.recordUnconfiguredNotificationLog({
+              id: `ntf_${crypto.randomBytes(7).toString('hex')}`,
+              dedupKey,
+              registrationId: scopedPayload.eventType === 'test' ? null : regId,
+              championshipId: scopedPayload.championshipId ?? null,
+              championshipName: scopedPayload.championshipName ?? null,
+              athleteName: scopedPayload.athleteName || null,
+              eventType: scopedPayload.eventType,
+              recipientSlot: recipient.slot,
+              channel: task.channel,
+              provider,
+              errorMessage: msg,
+              createdAt: new Date().toISOString(),
+            });
+          }
           results.push({
             recipientSlot: recipient.slot,
             channel: task.channel,
             status: 'skipped_unconfigured',
             provider,
-            error: 'Contato não preenchido (opcional).',
+            error: msg,
           });
           continue;
         }
-
-        const dedupKey =
-          payload.eventType === 'test'
-            ? `test:${Date.now()}:${crypto.randomBytes(4).toString('hex')}:${recipient.slot}:${task.channel}`
-            : `reg:${regId || payload.protocol}:${payload.eventType}:${recipient.slot}:${task.channel}`;
 
         const logId = `ntf_${crypto.randomBytes(7).toString('hex')}`;
         const reservation = await storage.reserveNotificationLog({
           id: logId,
           dedupKey,
-          registrationId: payload.eventType === 'test' ? null : regId,
-          eventType: payload.eventType,
+          registrationId: scopedPayload.eventType === 'test' ? null : regId,
+          championshipId: scopedPayload.championshipId ?? null,
+          championshipName: scopedPayload.championshipName ?? null,
+          athleteName: scopedPayload.athleteName || null,
+          eventType: scopedPayload.eventType,
           recipientSlot: recipient.slot,
           channel: task.channel,
           provider,
@@ -817,7 +920,12 @@ export async function dispatchAdminNotification(
         const dispatch =
           task.channel === 'email'
             ? await sendEmailViaResend(task.target, subject, html, plainText)
-            : await sendWhatsAppViaMetaCloud(task.target, enrichedPayload);
+            : await sendWhatsAppViaMetaCloud(task.target, scopedPayload);
+
+        const isChannelNotConfiguredOnServer =
+          !dispatch.ok &&
+          Boolean(dispatch.error) &&
+          /não configurad[oa]/i.test(dispatch.error || '');
 
         const errorDetail = dispatch.ok
           ? undefined
@@ -830,7 +938,11 @@ export async function dispatchAdminNotification(
         const nowIso = new Date().toISOString();
         if (reservation.reserved) {
           await storage.finalizeNotificationLog(logId, {
-            status: dispatch.ok ? 'sent' : 'failed',
+            status: dispatch.ok
+              ? 'sent'
+              : isChannelNotConfiguredOnServer
+                ? 'unconfigured'
+                : 'failed',
             providerMessageId: dispatch.messageId ?? null,
             errorMessage: dispatch.ok
               ? null
@@ -842,7 +954,11 @@ export async function dispatchAdminNotification(
         results.push({
           recipientSlot: recipient.slot,
           channel: task.channel,
-          status: dispatch.ok ? 'sent' : 'failed',
+          status: dispatch.ok
+            ? 'sent'
+            : isChannelNotConfiguredOnServer
+              ? 'skipped_unconfigured'
+              : 'failed',
           provider,
           providerMessageId: dispatch.messageId,
           error: errorDetail,

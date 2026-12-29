@@ -27,7 +27,12 @@ import {
   type SupabaseClient,
 } from 'https://esm.sh/@supabase/supabase-js@2.49.4';
 
-type NotificationEventType = 'registration_created' | 'receipt_attached' | 'test';
+type NotificationEventType =
+  | 'registration_created'
+  | 'receipt_attached'
+  | 'payment_updated'
+  | 'registration_confirmed'
+  | 'test';
 type RecipientSlot = 'admin1' | 'admin2';
 type TargetSlotFilter = 'all' | 'admin1' | 'admin2';
 type NotificationChannel = 'email' | 'whatsapp';
@@ -36,7 +41,11 @@ interface IncomingNotificationPayload {
   action?: 'status' | 'dispatch' | 'retry_failed';
   eventType?: NotificationEventType;
   targetSlot?: TargetSlotFilter;
+  channelFilter?: NotificationChannel;
+  dedupSuffix?: string;
   registrationId?: string;
+  championshipId?: string;
+  championshipName?: string;
   athleteName?: string;
   teamName?: string;
   jerseyNumber?: number | string;
@@ -57,7 +66,11 @@ interface IncomingNotificationPayload {
 interface NormalizedNotificationEvent {
   eventType: NotificationEventType;
   targetSlot: TargetSlotFilter;
+  channelFilter?: NotificationChannel;
+  dedupSuffix?: string;
   registrationId?: string;
+  championshipId?: string;
+  championshipName?: string;
   athleteName: string;
   teamName: string;
   jerseyNumber: number | string;
@@ -576,15 +589,31 @@ function parseDatabaseWebhookPayload(
   }
 
   let eventType: NotificationEventType | null = null;
+  let dedupSuffix: string | undefined;
+  let paymentStatusLabel = 'Pendente de conferência';
+
   if (payload.type === 'INSERT') {
     eventType = 'registration_created';
   } else if (payload.type === 'UPDATE') {
-    const nowUnderReview = String(rec.payment_status ?? '') === 'under_review';
+    const nowPayStatus = String(rec.payment_status ?? '');
+    const prevPayStatus = String(oldRec?.payment_status ?? '');
     const nowHasReceipt = Boolean(rec.has_receipt);
-    const prevUnderReview = String(oldRec?.payment_status ?? '') === 'under_review';
     const prevHasReceipt = Boolean(oldRec?.has_receipt);
-    if ((nowHasReceipt && !prevHasReceipt) || (nowUnderReview && !prevUnderReview)) {
+    const nowRegStatus = String(rec.status ?? 'pending');
+    const prevRegStatus = String(oldRec?.status ?? 'pending');
+
+    if ((nowHasReceipt && !prevHasReceipt) || (nowPayStatus === 'under_review' && prevPayStatus !== 'under_review')) {
       eventType = 'receipt_attached';
+      paymentStatusLabel = 'Comprovante anexado · Pendente de conferência';
+    } else if (nowPayStatus !== prevPayStatus && (nowPayStatus === 'paid' || nowPayStatus === 'not_found')) {
+      eventType = 'payment_updated';
+      dedupSuffix = nowPayStatus;
+      paymentStatusLabel =
+        nowPayStatus === 'paid' ? 'Pagamento confirmado' : 'Pagamento não localizado';
+    } else if (nowRegStatus === 'approved' && prevRegStatus !== 'approved') {
+      eventType = 'registration_confirmed';
+      paymentStatusLabel =
+        nowPayStatus === 'paid' ? 'Pagamento confirmado · Inscrição aprovada' : 'Inscrição aprovada';
     }
   }
 
@@ -592,12 +621,19 @@ function parseDatabaseWebhookPayload(
     return { matched: true, event: null };
   }
 
+  const assignedSlot =
+    rec.assigned_admin_slot === 'admin1' || rec.assigned_admin_slot === 'admin2'
+      ? (rec.assigned_admin_slot as RecipientSlot)
+      : ('admin1' as RecipientSlot);
+
   return {
     matched: true,
     event: {
       eventType,
-      targetSlot: 'all',
+      targetSlot: assignedSlot,
+      dedupSuffix,
       registrationId: String(rec.id ?? '').trim() || undefined,
+      championshipId: String(rec.championship_id ?? '').trim() || undefined,
       athleteName: String(rec.full_name ?? 'Atleta').trim() || 'Atleta',
       teamName: String(rec.team_name ?? 'Equipe').trim() || 'Equipe',
       jerseyNumber:
@@ -613,7 +649,7 @@ function parseDatabaseWebhookPayload(
                 new Date().toISOString(),
             )
           : String(rec.created_at ?? new Date().toISOString()),
-      paymentStatusLabel: 'Pendente de conferência',
+      paymentStatusLabel,
       adminPanelUrl: sanitizeAdminPanelUrl(),
     },
   };
@@ -631,23 +667,35 @@ function buildMessageContent(event: NormalizedNotificationEvent): {
   const heading =
     event.eventType === 'receipt_attached'
       ? '🚨 COMPROVANTE ANEXADO — ROYAL CUP POA'
-      : event.eventType === 'test'
-        ? '🚨 TESTE DE NOTIFICAÇÃO — ROYAL CUP POA'
-        : '🚨 NOVA INSCRIÇÃO — ROYAL CUP POA';
+      : event.eventType === 'payment_updated'
+        ? '💳 ATUALIZAÇÃO DE PAGAMENTO — ROYAL CUP POA'
+        : event.eventType === 'registration_confirmed'
+          ? '✅ INSCRIÇÃO CONFIRMADA — ROYAL CUP POA'
+          : event.eventType === 'test'
+            ? '🚨 TESTE DE NOTIFICAÇÃO — ROYAL CUP POA'
+            : '🚨 NOVA INSCRIÇÃO — ROYAL CUP POA';
 
   const intro =
     event.eventType === 'receipt_attached'
-      ? 'Um atleta anexou o comprovante Pix e a inscrição está aguardando conferência administrativa.'
-      : event.eventType === 'test'
-        ? 'Esta é uma notificação de teste privada enviada exclusivamente aos administradores cadastrados.'
-        : 'Uma nova inscrição está aguardando conferência administrativa.';
+      ? 'Um atleta sob sua responsabilidade anexou o comprovante Pix e a inscrição está aguardando conferência administrativa.'
+      : event.eventType === 'payment_updated'
+        ? 'O status de pagamento de um atleta sob sua responsabilidade foi atualizado no painel administrativo.'
+        : event.eventType === 'registration_confirmed'
+          ? 'A inscrição de um atleta sob sua responsabilidade foi confirmada na edição atual.'
+          : event.eventType === 'test'
+            ? 'Esta é uma notificação de teste privada enviada exclusivamente aos administradores cadastrados.'
+            : 'Uma nova inscrição foi atribuída exclusivamente a você e está aguardando conferência administrativa.';
 
   const subject =
     event.eventType === 'receipt_attached'
       ? `Comprovante Pix anexado — ${event.athleteName} (${event.protocol}) | Royal Cup POA`
-      : event.eventType === 'test'
-        ? 'Teste de Notificações Privadas — Royal Cup POA'
-        : `Nova inscrição aguardando conferência — ${event.athleteName} (${event.protocol}) | Royal Cup POA`;
+      : event.eventType === 'payment_updated'
+        ? `Atualização de pagamento — ${event.athleteName} (${event.protocol}) | Royal Cup POA`
+        : event.eventType === 'registration_confirmed'
+          ? `Inscrição confirmada — ${event.athleteName} (${event.protocol}) | Royal Cup POA`
+          : event.eventType === 'test'
+            ? 'Teste de Notificações Privadas — Royal Cup POA'
+            : `Nova inscrição aguardando conferência — ${event.athleteName} (${event.protocol}) | Royal Cup POA`;
 
   const plainText = [
     heading,
@@ -864,11 +912,92 @@ async function expireStalePendingReservation(
     .lt('created_at', cutoffIso);
 }
 
+async function resolveResponsibleAdminForRegistration(
+  supabase: SupabaseClient,
+  event: NormalizedNotificationEvent,
+): Promise<{
+  slot: TargetSlotFilter;
+  championshipId: string | null;
+  championshipName: string | null;
+}> {
+  if (event.eventType === 'test') {
+    return {
+      slot: event.targetSlot,
+      championshipId: event.championshipId ?? null,
+      championshipName: event.championshipName ?? null,
+    };
+  }
+
+  let resolvedSlot: RecipientSlot | null =
+    event.targetSlot === 'admin1' || event.targetSlot === 'admin2'
+      ? event.targetSlot
+      : null;
+  let championshipId = event.championshipId ?? null;
+  let championshipName = event.championshipName ?? null;
+
+  if (event.registrationId) {
+    const { data: regRow } = await supabase
+      .from('registrations')
+      .select('assigned_admin_slot, championship_id')
+      .eq('id', event.registrationId)
+      .maybeSingle();
+
+    const dbSlot = (regRow as { assigned_admin_slot?: string | null } | null)
+      ?.assigned_admin_slot;
+    const dbChampId = (regRow as { championship_id?: string | null } | null)
+      ?.championship_id;
+
+    if (dbSlot === 'admin1' || dbSlot === 'admin2') {
+      resolvedSlot = dbSlot;
+    }
+    if (dbChampId) {
+      championshipId = dbChampId;
+    }
+
+    // Se ainda nao tiver atribuicao no banco (ex.: insert direto via webhook), aloca atomicamente via RPC
+    if (!resolvedSlot) {
+      const { data: rpcData } = await supabase.rpc(
+        'allocate_registration_assignment',
+        { p_registration_id: event.registrationId },
+      );
+      if (Array.isArray(rpcData) && rpcData.length > 0) {
+        const allocated = rpcData[0] as {
+          assigned_admin_slot?: string;
+          championship_id?: string;
+          championship_name?: string;
+        };
+        resolvedSlot =
+          allocated.assigned_admin_slot === 'admin2' ? 'admin2' : 'admin1';
+        championshipId = allocated.championship_id || championshipId;
+        championshipName = allocated.championship_name || championshipName;
+      }
+    }
+  }
+
+  if (championshipId && !championshipName) {
+    const { data: edRow } = await supabase
+      .from('championship_editions')
+      .select('name')
+      .eq('id', championshipId)
+      .maybeSingle();
+    championshipName =
+      (edRow as { name?: string | null } | null)?.name ?? championshipName;
+  }
+
+  return {
+    slot: resolvedSlot || 'admin1',
+    championshipId,
+    championshipName,
+  };
+}
+
 async function dispatchEventToAdmins(
   supabase: SupabaseClient,
   event: NormalizedNotificationEvent,
   settings: AdminNotificationSettingsRow,
 ): Promise<DeliveryResult[]> {
+  const resolved = await resolveResponsibleAdminForRegistration(supabase, event);
+
   const allRecipients: { slot: RecipientSlot; email: string; whatsappDigits: string }[] = [
     {
       slot: 'admin1',
@@ -882,39 +1011,66 @@ async function dispatchEventToAdmins(
     },
   ];
 
+  // Eventos reais de inscricao sao sempre filtrados para UM UNICO administrador responsavel
   const recipients = allRecipients.filter(
-    (r) => event.targetSlot === 'all' || r.slot === event.targetSlot,
+    (r) => resolved.slot === 'all' || r.slot === resolved.slot,
   );
 
   const { subject, plainText, html } = buildMessageContent(event);
   const results: DeliveryResult[] = [];
   const regId = event.registrationId?.trim() || null;
+  const suffixPart = event.dedupSuffix
+    ? `:${event.dedupSuffix.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32)}`
+    : '';
 
   for (const recipient of recipients) {
     const tasks: { channel: NotificationChannel; target: string }[] = [
       { channel: 'email', target: isValidEmail(recipient.email) ? recipient.email : '' },
       { channel: 'whatsapp', target: recipient.whatsappDigits },
-    ];
+    ].filter(
+      (task) => !event.channelFilter || task.channel === event.channelFilter,
+    );
 
     for (const task of tasks) {
       const provider =
         task.channel === 'email' ? 'resend-edge' : 'whatsapp-cloud-edge';
 
+      const dedupKey =
+        event.eventType === 'test'
+          ? `test:${Date.now()}:${crypto.randomUUID().slice(0, 8)}:${recipient.slot}:${task.channel}`
+          : `reg:${regId || event.protocol}:${event.eventType}${suffixPart}:${recipient.slot}:${task.channel}`;
+
       if (!task.target) {
+        const msg =
+          task.channel === 'email'
+            ? 'E-mail do administrador responsável não configurado.'
+            : 'WhatsApp do administrador responsável não configurado.';
+        await supabase.from('admin_notification_logs').insert({
+          id: `ntf_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`,
+          dedup_key: `${dedupKey}:unconfigured:${Date.now()}`,
+          registration_id: event.eventType === 'test' ? null : regId,
+          championship_id: resolved.championshipId,
+          championship_name: resolved.championshipName,
+          athlete_name: event.athleteName || null,
+          event_type: event.eventType,
+          recipient_slot: recipient.slot,
+          channel: task.channel,
+          status: 'unconfigured',
+          attempt_number: 1,
+          provider,
+          error_message: msg,
+          created_at: new Date().toISOString(),
+        }).then(() => undefined, () => undefined);
+
         results.push({
           recipientSlot: recipient.slot,
           channel: task.channel,
           status: 'skipped_unconfigured',
           provider,
-          error: 'Contato não preenchido (opcional).',
+          error: msg,
         });
         continue;
       }
-
-      const dedupKey =
-        event.eventType === 'test'
-          ? `test:${Date.now()}:${crypto.randomUUID().slice(0, 8)}:${recipient.slot}:${task.channel}`
-          : `reg:${regId || event.protocol}:${event.eventType}:${recipient.slot}:${task.channel}`;
 
       let attemptNumber = 1;
       if (event.eventType !== 'test') {
@@ -946,9 +1102,15 @@ async function dispatchEventToAdmins(
 
       let { error: insertErr } = await supabase
         .from('admin_notification_logs')
-        .insert({ ...baseRow, attempt_number: attemptNumber });
+        .insert({
+          ...baseRow,
+          attempt_number: attemptNumber,
+          championship_id: resolved.championshipId,
+          championship_name: resolved.championshipName,
+          athlete_name: event.athleteName || null,
+        });
 
-      // Compatibilidade caso a coluna attempt_number ainda nao tenha sido aplicada no banco
+      // Compatibilidade caso as colunas novas ainda nao tenham sido aplicadas no banco
       if (insertErr && insertErr.code === '42703') {
         const retryInsert = await supabase
           .from('admin_notification_logs')
@@ -982,11 +1144,20 @@ async function dispatchEventToAdmins(
           ? await sendEmailResend(task.target, subject, html, plainText)
           : await sendWhatsAppCloudApi(task.target, event);
 
+      const isChannelNotConfigured =
+        !dispatch.ok &&
+        Boolean(dispatch.error) &&
+        /não configurad[oa]/i.test(dispatch.error || '');
+
       const nowIso = new Date().toISOString();
       await supabase
         .from('admin_notification_logs')
         .update({
-          status: dispatch.ok ? 'sent' : 'failed',
+          status: dispatch.ok
+            ? 'sent'
+            : isChannelNotConfigured
+              ? 'unconfigured'
+              : 'failed',
           provider_message_id: dispatch.messageId ?? null,
           error_message: dispatch.ok
             ? null
@@ -998,7 +1169,11 @@ async function dispatchEventToAdmins(
       results.push({
         recipientSlot: recipient.slot,
         channel: task.channel,
-        status: dispatch.ok ? 'sent' : 'failed',
+        status: dispatch.ok
+          ? 'sent'
+          : isChannelNotConfigured
+            ? 'skipped_unconfigured'
+            : 'failed',
         provider,
         attemptNumber,
         providerMessageId: dispatch.messageId,
@@ -1020,7 +1195,7 @@ async function retryRecentFailedNotifications(
 
   const { data: failedRows, error } = await supabase
     .from('admin_notification_logs')
-    .select('registration_id, event_type, dedup_key')
+    .select('registration_id, event_type, recipient_slot, dedup_key')
     .eq('status', 'failed')
     .neq('event_type', 'test')
     .not('registration_id', 'is', null)
@@ -1032,16 +1207,20 @@ async function retryRecentFailedNotifications(
     return [];
   }
 
-  // Agrupa pares unicos (registration_id + event_type) que ainda nao foram entregues
-  const pendingPairs = new Map<string, { registrationId: string; eventType: NotificationEventType }>();
+  const pendingPairs = new Map<
+    string,
+    { registrationId: string; eventType: NotificationEventType }
+  >();
   for (const row of failedRows as {
     registration_id?: string | null;
     event_type?: string;
-    dedup_key?: string;
   }[]) {
     if (
       !row.registration_id ||
-      (row.event_type !== 'registration_created' && row.event_type !== 'receipt_attached')
+      (row.event_type !== 'registration_created' &&
+        row.event_type !== 'receipt_attached' &&
+        row.event_type !== 'payment_updated' &&
+        row.event_type !== 'registration_confirmed')
     ) {
       continue;
     }
@@ -1059,7 +1238,7 @@ async function retryRecentFailedNotifications(
     const { data: reg } = await supabase
       .from('registrations')
       .select(
-        'id, full_name, team_name, jersey_number, payment_ref, created_at, payment_notified_at, status',
+        'id, full_name, team_name, jersey_number, payment_ref, created_at, payment_notified_at, status, championship_id, assigned_admin_slot',
       )
       .eq('id', pair.registrationId)
       .maybeSingle();
@@ -1074,15 +1253,21 @@ async function retryRecentFailedNotifications(
       payment_ref: string;
       created_at: string;
       payment_notified_at?: string | null;
+      championship_id?: string | null;
+      assigned_admin_slot?: string | null;
     };
 
-    // O indice unico ignora automaticamente os canais ja 'sent' e reenvia apenas os que falharam
+    const assignedSlot: RecipientSlot =
+      r.assigned_admin_slot === 'admin2' ? 'admin2' : 'admin1';
+
+    // Reenvia EXCLUSIVAMENTE ao administrador responsavel (nunca transfere para o outro)
     const res = await dispatchEventToAdmins(
       supabase,
       {
         eventType: pair.eventType,
-        targetSlot: 'all',
+        targetSlot: assignedSlot,
         registrationId: r.id,
+        championshipId: r.championship_id ?? undefined,
         athleteName: r.full_name,
         teamName: r.team_name,
         jerseyNumber: r.jersey_number,
@@ -1210,6 +1395,8 @@ Deno.serve(async (req: Request): Promise<Response> => {
     if (
       payload.eventType !== 'registration_created' &&
       payload.eventType !== 'receipt_attached' &&
+      payload.eventType !== 'payment_updated' &&
+      payload.eventType !== 'registration_confirmed' &&
       payload.eventType !== 'test'
     ) {
       return new Response(JSON.stringify({ ok: false, error: 'Invalid eventType' }), {
@@ -1219,14 +1406,25 @@ Deno.serve(async (req: Request): Promise<Response> => {
     }
 
     const targetSlot: TargetSlotFilter =
-      payload.targetSlot === 'admin1' || payload.targetSlot === 'admin2'
-        ? payload.targetSlot
-        : 'all';
+      payload.eventType === 'test'
+        ? payload.targetSlot === 'admin1' || payload.targetSlot === 'admin2'
+          ? payload.targetSlot
+          : 'all'
+        : payload.targetSlot === 'admin2'
+          ? 'admin2'
+          : 'admin1';
 
     event = {
       eventType: payload.eventType,
       targetSlot,
+      channelFilter:
+        payload.channelFilter === 'email' || payload.channelFilter === 'whatsapp'
+          ? payload.channelFilter
+          : undefined,
+      dedupSuffix: payload.dedupSuffix?.trim() || undefined,
       registrationId: payload.registrationId?.trim() || undefined,
+      championshipId: payload.championshipId?.trim() || undefined,
+      championshipName: payload.championshipName?.trim() || undefined,
       athleteName: String(payload.athleteName ?? 'Atleta').trim() || 'Atleta',
       teamName: String(payload.teamName ?? 'Equipe').trim() || 'Equipe',
       jerseyNumber: payload.jerseyNumber ?? '-',

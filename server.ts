@@ -1807,6 +1807,23 @@ async function startServer() {
     }
   });
 
+  // Serializa validacao de duplicidade + alocacao Round Robin + gravacao no processo
+  // (complementa o lock transacional FOR UPDATE no PostgreSQL do Supabase)
+  let registrationCreateQueue: Promise<void> = Promise.resolve();
+  async function withRegistrationCreateLock<T>(fn: () => Promise<T>): Promise<T> {
+    let release!: () => void;
+    const prev = registrationCreateQueue;
+    registrationCreateQueue = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
   // Public athlete registration endpoint (sends directly to organizers' shared database & opens payment)
   app.post('/api/registrations', async (req: Request, res: Response) => {
     const body = (req.body ?? {}) as {
@@ -1864,74 +1881,92 @@ async function startServer() {
     }
 
     try {
-      const existing = await storage.listRegistrations();
-      const active = existing.filter((item) => item.status !== 'declined');
-      const normTeam = normalizeName(teamName);
-      const normAthlete = normalizeName(fullName);
+      const creationResult = await withRegistrationCreateLock(async () => {
+        const existing = await storage.listRegistrations();
+        const active = existing.filter((item) => item.status !== 'declined');
+        const normTeam = normalizeName(teamName);
+        const normAthlete = normalizeName(fullName);
 
-      if (active.some((item) => onlyDigitsServer(item.phone) === phoneDigits)) {
-        res.status(409).json({
-          error: 'Já existe uma inscrição ativa vinculada a este número de celular.',
-        });
+        if (active.some((item) => onlyDigitsServer(item.phone) === phoneDigits)) {
+          return {
+            conflict: 'Já existe uma inscrição ativa vinculada a este número de celular.',
+          } as const;
+        }
+        if (
+          active.some(
+            (item) =>
+              normalizeName(item.fullName) === normAthlete &&
+              normalizeName(item.teamName) === normTeam,
+          )
+        ) {
+          return {
+            conflict: 'Este atleta já possui uma inscrição ativa nesta equipe.',
+          } as const;
+        }
+        if (
+          active.some(
+            (item) =>
+              normalizeName(item.teamName) === normTeam &&
+              item.jerseyNumber === jerseyNumber,
+          )
+        ) {
+          return {
+            conflict: `O número ${jerseyNumber} já está reservado por outro atleta na equipe "${teamName}".`,
+          } as const;
+        }
+
+        const paymentCfg = await getEffectivePaymentConfig();
+        const regId = `reg_${crypto.randomBytes(4).toString('hex')}`;
+        const refCode = `RC${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+        const paymentToken = crypto.randomBytes(18).toString('base64url');
+        const createdAt = new Date().toISOString();
+
+        // Alocacao atomica Round Robin (1: Manoela, 2: Arthur, 3: Manoela, 4: Arthur...)
+        const allocation = await storage.allocateRoundRobinAssignment(regId);
+
+        const entry: ServerAthleteRegistration = {
+          id: regId,
+          fullName,
+          age,
+          phone: phoneRaw,
+          jerseyNumber,
+          teamName,
+          teamId: `team_${normTeam.replace(/[^a-z0-9]/g, '_').slice(0, 24)}`,
+          status: 'pending',
+          acceptedRegulation,
+          acceptedPrivacy,
+          goals: 0,
+          createdAt,
+          championshipId: allocation.championshipId,
+          assignedAdminSlot: allocation.assignedAdminSlot,
+          assignedAdminOrder: allocation.assignedAdminOrder,
+          assignedAt: allocation.assignedAt,
+          participatedInGames: false,
+          paymentStatus: 'awaiting_payment',
+          paymentAmountCents: paymentCfg.feeCents,
+          paymentRef: refCode,
+          paymentTokenHash: sha256Hex(paymentToken),
+          hasReceipt: false,
+        };
+
+        await storage.insertRegistration(entry);
+        return { entry, allocation, paymentCfg, paymentToken } as const;
+      });
+
+      if ('conflict' in creationResult) {
+        res.status(409).json({ error: creationResult.conflict });
         return;
       }
-      if (
-        active.some(
-          (item) =>
-            normalizeName(item.fullName) === normAthlete &&
-            normalizeName(item.teamName) === normTeam,
-        )
-      ) {
-        res.status(409).json({
-          error: 'Este atleta já possui uma inscrição ativa nesta equipe.',
-        });
-        return;
-      }
-      if (
-        active.some(
-          (item) =>
-            normalizeName(item.teamName) === normTeam &&
-            item.jerseyNumber === jerseyNumber,
-        )
-      ) {
-        res.status(409).json({
-          error: `O número ${jerseyNumber} já está reservado por outro atleta na equipe "${teamName}".`,
-        });
-        return;
-      }
 
-      const paymentCfg = await getEffectivePaymentConfig();
-      const regId = `reg_${crypto.randomBytes(4).toString('hex')}`;
-      const refCode = `RC${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
-      const paymentToken = crypto.randomBytes(18).toString('base64url');
-      const createdAt = new Date().toISOString();
+      const { entry, allocation, paymentCfg, paymentToken } = creationResult;
 
-      const entry: ServerAthleteRegistration = {
-        id: regId,
-        fullName,
-        age,
-        phone: phoneRaw,
-        jerseyNumber,
-        teamName,
-        teamId: `team_${normTeam.replace(/[^a-z0-9]/g, '_').slice(0, 24)}`,
-        status: 'pending',
-        acceptedRegulation,
-        acceptedPrivacy,
-        goals: 0,
-        createdAt,
-        paymentStatus: 'awaiting_payment',
-        paymentAmountCents: paymentCfg.feeCents,
-        paymentRef: refCode,
-        paymentTokenHash: sha256Hex(paymentToken),
-        hasReceipt: false,
-      };
-
-      await storage.insertRegistration(entry);
-
-      // Disparo assincrono e nao-bloqueante EXCLUSIVO para os 2 administradores
+      // Disparo assincrono e nao-bloqueante EXCLUSIVO ao administrador responsavel (Round Robin)
       void dispatchAdminNotification(storage, {
         eventType: 'registration_created',
+        targetSlot: allocation.assignedAdminSlot,
         registrationId: entry.id,
+        championshipId: allocation.championshipId,
+        championshipName: allocation.championshipName,
         athleteName: entry.fullName,
         teamName: entry.teamName,
         jerseyNumber: entry.jerseyNumber,
@@ -1966,7 +2001,7 @@ async function startServer() {
         payment: {
           registrationId: entry.id,
           paymentToken,
-          refCode,
+          refCode: entry.paymentRef,
           amountCents: entry.paymentAmountCents,
           paymentStatus: entry.paymentStatus,
           statusCode: paymentStatusToApiCode(entry.paymentStatus),
@@ -2040,7 +2075,7 @@ async function startServer() {
     };
 
     try {
-      const existing = await storage.listRegistrations();
+      const existing = await storage.listRegistrations({ includeArchived: true });
       const current = existing.find((item) => item.id === id);
       if (!current) {
         res.status(404).json({ error: 'Inscrição não encontrada.' });
@@ -2194,17 +2229,23 @@ async function startServer() {
       };
       await storage.updateRegistration(updated);
 
-      // Envia nova notificacao privada apenas se o comprovante ainda nao havia sido enviado
+      // Envia nova notificacao privada EXCLUSIVAMENTE ao administrador responsavel (sem alterar o vinculo)
       if (!current.hasReceipt) {
+        const editions = await storage.listChampionships().catch(() => []);
+        const editionName =
+          editions.find((e) => e.id === updated.championshipId)?.name || undefined;
         void dispatchAdminNotification(storage, {
           eventType: 'receipt_attached',
+          targetSlot: updated.assignedAdminSlot || 'admin1',
           registrationId: updated.id,
+          championshipId: updated.championshipId,
+          championshipName: editionName,
           athleteName: updated.fullName,
           teamName: updated.teamName,
           jerseyNumber: updated.jerseyNumber,
           protocol: updated.paymentRef,
           createdAtIso: now,
-          paymentStatusLabel: 'Pendente de conferência',
+          paymentStatusLabel: 'Comprovante anexado · Pendente de conferência',
           adminPanelUrl: resolvePublicAdminPanelUrl(),
         }).catch(() => {
           // Falha de envio jamais bloqueia o envio do comprovante
@@ -2250,7 +2291,7 @@ async function startServer() {
     };
 
     try {
-      const existing = await storage.listRegistrations();
+      const existing = await storage.listRegistrations({ includeArchived: true });
       const current = existing.find((item) => item.id === id);
       if (!current) {
         res.status(404).json({ error: 'Inscrição não encontrada.' });
@@ -2393,15 +2434,21 @@ async function startServer() {
       await storage.updateRegistration(updated);
 
       if (!current.hasReceipt) {
+        const editions = await storage.listChampionships().catch(() => []);
+        const editionName =
+          editions.find((e) => e.id === updated.championshipId)?.name || undefined;
         void dispatchAdminNotification(storage, {
           eventType: 'receipt_attached',
+          targetSlot: updated.assignedAdminSlot || 'admin1',
           registrationId: updated.id,
+          championshipId: updated.championshipId,
+          championshipName: editionName,
           athleteName: updated.fullName,
           teamName: updated.teamName,
           jerseyNumber: updated.jerseyNumber,
           protocol: updated.paymentRef,
           createdAtIso: now,
-          paymentStatusLabel: 'Pendente de conferência',
+          paymentStatusLabel: 'Comprovante anexado · Pendente de conferência',
           adminPanelUrl: resolvePublicAdminPanelUrl(),
         }).catch(() => {
           // Falha de envio jamais bloqueia o envio do comprovante
@@ -2583,7 +2630,18 @@ async function startServer() {
     }
     try {
       res.setHeader('Cache-Control', 'no-store, private');
-      const items = await storage.listRegistrations();
+      const scope = typeof req.query.scope === 'string' ? req.query.scope : '';
+      const champId =
+        typeof req.query.championshipId === 'string'
+          ? req.query.championshipId.trim()
+          : '';
+      const items = await storage.listRegistrations(
+        scope === 'all'
+          ? { includeArchived: true }
+          : champId
+            ? { championshipId: champId }
+            : undefined,
+      );
       res.json({
         registrations: items.map(sanitizeRegistrationForAdmin),
       });
@@ -2606,13 +2664,16 @@ async function startServer() {
     };
 
     try {
-      const existing = await storage.listRegistrations();
+      const existing = await storage.listRegistrations({ includeArchived: true });
       const current = existing.find((item) => item.id === id);
       if (!current) {
         res.status(404).json({ error: 'Inscrição não encontrada.' });
         return;
       }
       const now = new Date().toISOString();
+      const editions = await storage.listChampionships().catch(() => []);
+      const editionName =
+        editions.find((e) => e.id === current.championshipId)?.name || undefined;
 
       const nextGoals =
         typeof body.goals === 'number' && Number.isFinite(body.goals) && body.goals >= 0
@@ -2653,6 +2714,23 @@ async function startServer() {
           }),
         };
         await storage.updateRegistration(updated);
+
+        void dispatchAdminNotification(storage, {
+          eventType: 'payment_updated',
+          dedupSuffix: 'not_found',
+          targetSlot: updated.assignedAdminSlot || 'admin1',
+          registrationId: updated.id,
+          championshipId: updated.championshipId,
+          championshipName: editionName,
+          athleteName: updated.fullName,
+          teamName: updated.teamName,
+          jerseyNumber: updated.jerseyNumber,
+          protocol: updated.paymentRef,
+          createdAtIso: now,
+          paymentStatusLabel: 'Pagamento não localizado',
+          adminPanelUrl: resolvePublicAdminPanelUrl(),
+        }).catch(() => undefined);
+
         res.json({
           ok: true,
           statusCode: paymentStatusToApiCode(updated.paymentStatus),
@@ -2704,6 +2782,7 @@ async function startServer() {
         }
 
         const wasAlreadyPaid = current.paymentStatus === 'paid';
+        const wasAlreadyApproved = current.status === 'approved';
         const promotedStatus =
           body.status === undefined && nextStatus === 'pending'
             ? 'approved'
@@ -2735,6 +2814,42 @@ async function startServer() {
               }),
         };
         await storage.updateRegistration(updated);
+
+        if (!wasAlreadyPaid) {
+          void dispatchAdminNotification(storage, {
+            eventType: 'payment_updated',
+            dedupSuffix: 'paid',
+            targetSlot: updated.assignedAdminSlot || 'admin1',
+            registrationId: updated.id,
+            championshipId: updated.championshipId,
+            championshipName: editionName,
+            athleteName: updated.fullName,
+            teamName: updated.teamName,
+            jerseyNumber: updated.jerseyNumber,
+            protocol: updated.paymentRef,
+            createdAtIso: now,
+            paymentStatusLabel: 'Pagamento confirmado',
+            adminPanelUrl: resolvePublicAdminPanelUrl(),
+          }).catch(() => undefined);
+        }
+
+        if (!wasAlreadyApproved && updated.status === 'approved') {
+          void dispatchAdminNotification(storage, {
+            eventType: 'registration_confirmed',
+            targetSlot: updated.assignedAdminSlot || 'admin1',
+            registrationId: updated.id,
+            championshipId: updated.championshipId,
+            championshipName: editionName,
+            athleteName: updated.fullName,
+            teamName: updated.teamName,
+            jerseyNumber: updated.jerseyNumber,
+            protocol: updated.paymentRef,
+            createdAtIso: now,
+            paymentStatusLabel: 'Pagamento confirmado · Inscrição aprovada',
+            adminPanelUrl: resolvePublicAdminPanelUrl(),
+          }).catch(() => undefined);
+        }
+
         res.json({
           ok: true,
           registration: sanitizeRegistrationForAdmin(updated),
@@ -2756,6 +2871,27 @@ async function startServer() {
         paymentStatus: nextPaymentStatus,
       };
       await storage.updateRegistration(updated);
+
+      if (current.status !== 'approved' && updated.status === 'approved') {
+        void dispatchAdminNotification(storage, {
+          eventType: 'registration_confirmed',
+          targetSlot: updated.assignedAdminSlot || 'admin1',
+          registrationId: updated.id,
+          championshipId: updated.championshipId,
+          championshipName: editionName,
+          athleteName: updated.fullName,
+          teamName: updated.teamName,
+          jerseyNumber: updated.jerseyNumber,
+          protocol: updated.paymentRef,
+          createdAtIso: now,
+          paymentStatusLabel:
+            updated.paymentStatus === 'paid'
+              ? 'Pagamento confirmado · Inscrição aprovada'
+              : 'Inscrição aprovada',
+          adminPanelUrl: resolvePublicAdminPanelUrl(),
+        }).catch(() => undefined);
+      }
+
       res.json({
         ok: true,
         statusCode: paymentStatusToApiCode(updated.paymentStatus),
@@ -2849,7 +2985,7 @@ async function startServer() {
     }
 
     try {
-      const existing = await storage.listRegistrations();
+      const existing = await storage.listRegistrations({ includeArchived: true });
       const current = existing.find((item) => item.id === regId);
       if (!current) {
         res.status(404).json({ error: 'Inscrição não encontrada.' });
@@ -2945,16 +3081,18 @@ async function startServer() {
     }
     try {
       res.setHeader('Cache-Control', 'no-store');
-      const [settings, logs, runtime] = await Promise.all([
+      const [settings, logs, runtime, playedAthletes] = await Promise.all([
         storage.readAdminNotificationSettings(),
-        storage.listAdminNotificationLogs(30),
+        storage.listAdminNotificationLogs(80),
         getNotificationRuntimeStatus(storage, { forceRefresh: true }),
+        storage.readPlayedAthletesState(),
       ]);
       res.json({
         ok: true,
         settings,
         runtime,
         logs,
+        playedAthletes,
       });
     } catch (err) {
       handleStorageError(err, res);
@@ -3080,7 +3218,7 @@ async function startServer() {
       });
 
       const [logs, runtime] = await Promise.all([
-        storage.listAdminNotificationLogs(30),
+        storage.listAdminNotificationLogs(80),
         getNotificationRuntimeStatus(storage, { forceRefresh: true }),
       ]);
       res.json({
@@ -3104,8 +3242,476 @@ async function startServer() {
     }
     try {
       res.setHeader('Cache-Control', 'no-store');
-      const logs = await storage.listAdminNotificationLogs(40);
-      res.json({ ok: true, logs });
+      const [logs, playedAthletes] = await Promise.all([
+        storage.listAdminNotificationLogs(80),
+        storage.readPlayedAthletesState(),
+      ]);
+      res.json({ ok: true, logs, playedAthletes });
+    } catch (err) {
+      handleStorageError(err, res);
+    }
+  });
+
+  app.get('/api/admin/notifications/overview', async (req: Request, res: Response) => {
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'Sessão inválida ou expirada.' });
+      return;
+    }
+    try {
+      res.setHeader('Cache-Control', 'no-store, private');
+      const [settings, runtime, championships, allRegs, rawLogs] =
+        await Promise.all([
+          storage.readAdminNotificationSettings(),
+          getNotificationRuntimeStatus(storage, { forceRefresh: true }),
+          storage.listChampionships(),
+          storage.listRegistrations({ includeArchived: true }),
+          storage.listAdminNotificationLogs(300),
+        ]);
+
+      const activeChampionship =
+        championships.find((e) => e.status === 'active') ||
+        championships[0] || {
+          id: 'ed_initial',
+          name: 'Royal Cup POA — Edição 1',
+          editionNumber: 1,
+          status: 'active' as const,
+          nextAdminSlot: 'admin1' as const,
+          assignmentSequence: 0,
+          startedAt: new Date().toISOString(),
+          endedAt: null,
+          endedBy: null,
+        };
+
+      const editionById = new Map(championships.map((e) => [e.id, e]));
+      const regById = new Map(allRegs.map((r) => [r.id, r]));
+
+      // Enrich logs with athleteName and championshipName without mutating historical DB records
+      const enrichedLogs = rawLogs.map((log) => {
+        const reg = log.registrationId ? regById.get(log.registrationId) : undefined;
+        const champId = log.championshipId || reg?.championshipId || null;
+        const champName =
+          log.championshipName ||
+          (champId ? editionById.get(champId)?.name : null) ||
+          (log.eventType === 'test' ? activeChampionship.name : null);
+        const athleteName =
+          log.athleteName ||
+          reg?.fullName ||
+          (log.eventType === 'test' ? 'Teste administrativo' : null);
+        return {
+          ...log,
+          championshipId: champId,
+          championshipName: champName,
+          athleteName,
+        };
+      });
+
+      // Compute latest email/whatsapp delivery status per registration for its assigned admin
+      type ChannelSummary = {
+        status: 'sent' | 'pending' | 'failed' | 'unconfigured';
+        error?: string | null;
+        at?: string | null;
+        eventType?: string | null;
+      };
+      const emailStatusByReg = new Map<string, ChannelSummary>();
+      const waStatusByReg = new Map<string, ChannelSummary>();
+
+      for (const log of enrichedLogs) {
+        if (!log.registrationId || log.eventType === 'test') continue;
+        const targetMap =
+          log.channel === 'email' ? emailStatusByReg : waStatusByReg;
+        if (!targetMap.has(log.registrationId)) {
+          targetMap.set(log.registrationId, {
+            status: log.status,
+            error: log.errorMessage ?? null,
+            at: log.sentAt || log.createdAt,
+            eventType: log.eventType,
+          });
+        }
+      }
+
+      const enrichRegistration = (reg: ServerAthleteRegistration) => {
+        const safe = sanitizeRegistrationForAdmin(reg);
+        const champId = reg.championshipId || activeChampionship.id;
+        const champName =
+          editionById.get(champId)?.name || activeChampionship.name;
+        const slot = reg.assignedAdminSlot || 'admin1';
+        const adminEmailConfigured =
+          slot === 'admin2'
+            ? Boolean(settings.admin2Email.trim())
+            : Boolean(settings.admin1Email.trim());
+        const adminWaConfigured =
+          slot === 'admin2'
+            ? Boolean(settings.admin2Whatsapp.trim())
+            : Boolean(settings.admin1Whatsapp.trim());
+
+        const emailInfo = emailStatusByReg.get(reg.id) ?? {
+          status: adminEmailConfigured ? ('pending' as const) : ('unconfigured' as const),
+          error: adminEmailConfigured
+            ? null
+            : 'E-mail do administrador responsável não configurado.',
+          at: null,
+          eventType: null,
+        };
+        const waInfo = waStatusByReg.get(reg.id) ?? {
+          status: adminWaConfigured ? ('pending' as const) : ('unconfigured' as const),
+          error: adminWaConfigured
+            ? null
+            : 'WhatsApp do administrador responsável não configurado.',
+          at: null,
+          eventType: null,
+        };
+
+        return {
+          ...safe,
+          championshipId: champId,
+          championshipName: champName,
+          assignedAdminSlot: slot,
+          participatedInGames: Boolean(reg.participatedInGames),
+          emailNotificationStatus: emailInfo.status,
+          emailNotificationError: emailInfo.error ?? null,
+          emailNotificationAt: emailInfo.at ?? null,
+          whatsappNotificationStatus: waInfo.status,
+          whatsappNotificationError: waInfo.error ?? null,
+          whatsappNotificationAt: waInfo.at ?? null,
+        };
+      };
+
+      const allEnriched = allRegs.map(enrichRegistration);
+      const activeEnriched = allEnriched.filter(
+        (r) => r.championshipId === activeChampionship.id,
+      );
+
+      const championshipsWithStats = championships.map((ed) => {
+        const edRegs = allEnriched.filter((r) => r.championshipId === ed.id);
+        return {
+          ...ed,
+          stats: {
+            totalRegistrations: edRegs.length,
+            confirmedPayments: edRegs.filter((r) => r.paymentStatus === 'paid').length,
+            participantsCount: edRegs.filter((r) => r.participatedInGames).length,
+            manoelaCount: edRegs.filter((r) => r.assignedAdminSlot === 'admin1').length,
+            arthurCount: edRegs.filter((r) => r.assignedAdminSlot === 'admin2').length,
+          },
+        };
+      });
+
+      res.json({
+        ok: true,
+        settings,
+        runtime,
+        activeChampionship:
+          championshipsWithStats.find((e) => e.id === activeChampionship.id) ??
+          {
+            ...activeChampionship,
+            stats: {
+              totalRegistrations: activeEnriched.length,
+              confirmedPayments: activeEnriched.filter(
+                (r) => r.paymentStatus === 'paid',
+              ).length,
+              participantsCount: activeEnriched.filter(
+                (r) => r.participatedInGames,
+              ).length,
+              manoelaCount: activeEnriched.filter(
+                (r) => r.assignedAdminSlot === 'admin1',
+              ).length,
+              arthurCount: activeEnriched.filter(
+                (r) => r.assignedAdminSlot === 'admin2',
+              ).length,
+            },
+          },
+        championships: championshipsWithStats,
+        activeRegistrations: activeEnriched,
+        allRegistrations: allEnriched,
+        logs: enrichedLogs,
+      });
+    } catch (err) {
+      handleStorageError(err, res);
+    }
+  });
+
+  // Reenvio exclusivo ao administrador responsavel (NUNCA transfere o atleta para o outro administrador)
+  app.post('/api/admin/notifications/retry', async (req: Request, res: Response) => {
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'Sessão inválida ou expirada.' });
+      return;
+    }
+    try {
+      res.setHeader('Cache-Control', 'no-store, private');
+      const body = (req.body ?? {}) as {
+        registrationId?: unknown;
+        eventType?: unknown;
+        channel?: unknown;
+      };
+      const registrationId =
+        typeof body.registrationId === 'string' ? body.registrationId.trim() : '';
+      if (!registrationId) {
+        res.status(400).json({ error: 'Informe a inscrição para reenviar a notificação.' });
+        return;
+      }
+
+      const reg = await storage.findRegistrationById(registrationId);
+      if (!reg) {
+        res.status(404).json({ error: 'Inscrição não encontrada.' });
+        return;
+      }
+
+      const eventType =
+        body.eventType === 'receipt_attached' ||
+        body.eventType === 'payment_updated' ||
+        body.eventType === 'registration_confirmed'
+          ? body.eventType
+          : 'registration_created';
+
+      const channelFilter =
+        body.channel === 'email' || body.channel === 'whatsapp'
+          ? body.channel
+          : undefined;
+
+      const editions = await storage.listChampionships().catch(() => []);
+      const editionName =
+        editions.find((e) => e.id === reg.championshipId)?.name || undefined;
+
+      const responsibleSlot = reg.assignedAdminSlot || 'admin1';
+      const paymentStatusLabel =
+        reg.paymentStatus === 'paid'
+          ? 'Pagamento confirmado'
+          : reg.paymentStatus === 'not_found'
+            ? 'Pagamento não localizado'
+            : reg.hasReceipt
+              ? 'Comprovante anexado · Pendente de conferência'
+              : 'Pendente de conferência';
+
+      const dispatch = await dispatchAdminNotification(storage, {
+        eventType,
+        targetSlot: responsibleSlot,
+        channelFilter,
+        registrationId: reg.id,
+        championshipId: reg.championshipId,
+        championshipName: editionName,
+        athleteName: reg.fullName,
+        teamName: reg.teamName,
+        jerseyNumber: reg.jerseyNumber,
+        protocol: reg.paymentRef,
+        createdAtIso: reg.createdAt,
+        paymentStatusLabel,
+        adminPanelUrl: resolvePublicAdminPanelUrl(),
+        triggeredBy: session.displayName,
+      });
+
+      res.json({
+        ok: true,
+        assignedAdminSlot: responsibleSlot,
+        transport: dispatch.transport,
+        results: dispatch.results,
+      });
+    } catch (err) {
+      handleStorageError(err, res);
+    }
+  });
+
+  // Confirmacao explicita de participacao real nos jogos (nao inferida por inscricao ou pagamento)
+  app.put('/api/admin/registrations/:id/participation', async (req: Request, res: Response) => {
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'Sessão inválida ou expirada.' });
+      return;
+    }
+    const id = req.params.id;
+    const body = (req.body ?? {}) as { participated?: unknown };
+    if (typeof body.participated !== 'boolean') {
+      res.status(400).json({ error: 'Informe o status de participação válido.' });
+      return;
+    }
+    try {
+      res.setHeader('Cache-Control', 'no-store, private');
+      const current = await storage.findRegistrationById(id);
+      if (!current) {
+        res.status(404).json({ error: 'Inscrição não encontrada.' });
+        return;
+      }
+      if (body.participated && current.status === 'declined') {
+        res.status(409).json({
+          error: 'Não é possível confirmar participação de uma inscrição recusada.',
+        });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      const updated: ServerAthleteRegistration = {
+        ...current,
+        participatedInGames: body.participated,
+        participatedConfirmedAt: body.participated ? now : undefined,
+        participatedConfirmedBy: body.participated
+          ? session.displayName
+          : undefined,
+      };
+      await storage.updateRegistration(updated);
+      res.json({
+        ok: true,
+        registration: sanitizeRegistrationForAdmin(updated),
+      });
+    } catch (err) {
+      handleStorageError(err, res);
+    }
+  });
+
+  // Listagem de edicoes do campeonato (ativa + arquivadas)
+  app.get('/api/admin/championships', async (req: Request, res: Response) => {
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'Sessão inválida ou expirada.' });
+      return;
+    }
+    try {
+      res.setHeader('Cache-Control', 'no-store, private');
+      const [championships, allRegs] = await Promise.all([
+        storage.listChampionships(),
+        storage.listRegistrations({ includeArchived: true }),
+      ]);
+      const items = championships.map((ed) => {
+        const edRegs = allRegs.filter((r) => r.championshipId === ed.id);
+        return {
+          ...ed,
+          stats: {
+            totalRegistrations: edRegs.length,
+            confirmedPayments: edRegs.filter((r) => r.paymentStatus === 'paid').length,
+            participantsCount: edRegs.filter((r) => Boolean(r.participatedInGames)).length,
+            manoelaCount: edRegs.filter((r) => (r.assignedAdminSlot || 'admin1') === 'admin1').length,
+            arthurCount: edRegs.filter((r) => r.assignedAdminSlot === 'admin2').length,
+          },
+        };
+      });
+      res.json({ ok: true, championships: items });
+    } catch (err) {
+      handleStorageError(err, res);
+    }
+  });
+
+  // Encerramento seguro da edicao atual + arquivamento nao destrutivo + inicio de nova edicao (reinicia Round Robin em Manoela)
+  app.post('/api/admin/championships/archive-and-start', async (req: Request, res: Response) => {
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'Sessão inválida ou expirada.' });
+      return;
+    }
+    try {
+      res.setHeader('Cache-Control', 'no-store, private');
+      const body = (req.body ?? {}) as {
+        confirmed?: unknown;
+        newEditionName?: unknown;
+      };
+      if (body.confirmed !== true) {
+        res.status(400).json({
+          error: 'Confirmação explícita obrigatória para encerrar a edição atual e iniciar um novo campeonato.',
+        });
+        return;
+      }
+
+      const newEditionName =
+        typeof body.newEditionName === 'string'
+          ? body.newEditionName.trim().slice(0, 120)
+          : '';
+
+      const activeRegs = await storage.listRegistrations();
+      const summary = {
+        totalRegistrations: activeRegs.length,
+        confirmedPayments: activeRegs.filter((r) => r.paymentStatus === 'paid').length,
+        participantsCount: activeRegs.filter((r) => Boolean(r.participatedInGames)).length,
+        manoelaCount: activeRegs.filter((r) => (r.assignedAdminSlot || 'admin1') === 'admin1').length,
+        arthurCount: activeRegs.filter((r) => r.assignedAdminSlot === 'admin2').length,
+        archivedAt: new Date().toISOString(),
+        archivedBy: session.displayName,
+      };
+
+      const result = await storage.archiveAndStartNewChampionship({
+        newName: newEditionName || undefined,
+        actor: session.displayName,
+        summary,
+      });
+
+      res.json({
+        ok: true,
+        archivedEdition: result.archivedEdition,
+        newEdition: result.newEdition,
+        summary,
+      });
+    } catch (err) {
+      handleStorageError(err, res);
+    }
+  });
+
+  app.get('/api/admin/notifications/played-athletes', async (req: Request, res: Response) => {
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'Sessão inválida ou expirada.' });
+      return;
+    }
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const playedAthletes = await storage.readPlayedAthletesState();
+      res.json({ ok: true, playedAthletes });
+    } catch (err) {
+      handleStorageError(err, res);
+    }
+  });
+
+  app.put('/api/admin/notifications/played-athletes', async (req: Request, res: Response) => {
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'Sessão inválida ou expirada.' });
+      return;
+    }
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const body = (req.body ?? {}) as { athleteIds?: unknown };
+      if (!Array.isArray(body.athleteIds)) {
+        res.status(400).json({ error: 'Lista de atletas inválida.' });
+        return;
+      }
+      const cleanedIds = Array.from(
+        new Set(
+          body.athleteIds
+            .filter((item): item is string => typeof item === 'string')
+            .map((item) => item.trim())
+            .filter((item) => item.length > 0 && item.length <= 120),
+        ),
+      ).slice(0, 500);
+
+      const current = await storage.readPlayedAthletesState();
+      const nextState = {
+        athleteIds: cleanedIds,
+        updatedAt: new Date().toISOString(),
+        updatedBy: session.displayName,
+        lastResetAt: current.lastResetAt,
+        lastResetBy: current.lastResetBy,
+      };
+      await storage.writePlayedAthletesState(nextState);
+      res.json({ ok: true, playedAthletes: nextState });
+    } catch (err) {
+      handleStorageError(err, res);
+    }
+  });
+
+  app.post('/api/admin/notifications/played-athletes/reset', async (req: Request, res: Response) => {
+    const session = getAuthenticatedSession(req);
+    if (!session) {
+      res.status(401).json({ error: 'Sessão inválida ou expirada.' });
+      return;
+    }
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const now = new Date().toISOString();
+      const nextState = {
+        athleteIds: [],
+        updatedAt: now,
+        updatedBy: session.displayName,
+        lastResetAt: now,
+        lastResetBy: session.displayName,
+      };
+      await storage.writePlayedAthletesState(nextState);
+      res.json({ ok: true, playedAthletes: nextState });
     } catch (err) {
       handleStorageError(err, res);
     }

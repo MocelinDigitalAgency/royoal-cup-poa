@@ -127,6 +127,21 @@ export interface Team {
   createdAt: string;
 }
 
+export type AdminRecipientSlot = 'admin1' | 'admin2';
+
+export interface ChampionshipEdition {
+  id: string;
+  name: string;
+  editionNumber: number;
+  status: 'active' | 'archived';
+  nextAdminSlot: AdminRecipientSlot;
+  assignmentSequence: number;
+  startedAt: string;
+  endedAt?: string | null;
+  endedBy?: string | null;
+  archivedSummary?: Record<string, unknown>;
+}
+
 export interface AthleteRegistration {
   id: string;
   fullName: string;
@@ -140,6 +155,14 @@ export interface AthleteRegistration {
   acceptedPrivacy: boolean;
   goals: number;
   createdAt: string;
+  championshipId?: string;
+  championshipName?: string;
+  assignedAdminSlot?: AdminRecipientSlot;
+  assignedAdminOrder?: number;
+  assignedAt?: string;
+  participatedInGames?: boolean;
+  participatedConfirmedAt?: string;
+  participatedConfirmedBy?: string;
   paymentStatus?: PaymentStatus;
   paymentAmountCents?: number;
   paymentRef?: string;

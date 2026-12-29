@@ -40,6 +40,13 @@ export interface ServerAthleteRegistration {
   acceptedPrivacy: boolean;
   goals: number;
   createdAt: string;
+  championshipId?: string;
+  assignedAdminSlot?: NotificationRecipientSlotServer;
+  assignedAdminOrder?: number;
+  assignedAt?: string;
+  participatedInGames?: boolean;
+  participatedConfirmedAt?: string;
+  participatedConfirmedBy?: string;
   paymentStatus: PaymentStatusServer;
   paymentAmountCents: number;
   paymentRef: string;
@@ -116,25 +123,64 @@ export interface ServerAdminNotificationSettings {
 export type NotificationEventTypeServer =
   | 'registration_created'
   | 'receipt_attached'
+  | 'payment_updated'
+  | 'registration_confirmed'
   | 'test';
 
 export type NotificationRecipientSlotServer = 'admin1' | 'admin2';
 export type NotificationChannelServer = 'email' | 'whatsapp';
-export type NotificationDeliveryStatusServer = 'pending' | 'sent' | 'failed';
+export type NotificationDeliveryStatusServer =
+  | 'pending'
+  | 'sent'
+  | 'failed'
+  | 'unconfigured';
+
+export interface ServerChampionshipEdition {
+  id: string;
+  name: string;
+  editionNumber: number;
+  status: 'active' | 'archived';
+  nextAdminSlot: NotificationRecipientSlotServer;
+  assignmentSequence: number;
+  startedAt: string;
+  endedAt?: string | null;
+  endedBy?: string | null;
+  archivedSummary?: Record<string, unknown>;
+}
+
+export interface ServerRoundRobinAllocation {
+  championshipId: string;
+  championshipName: string;
+  assignedAdminSlot: NotificationRecipientSlotServer;
+  assignedAdminOrder: number;
+  assignedAt: string;
+}
 
 export interface ServerAdminNotificationLog {
   id: string;
   dedupKey: string;
   registrationId?: string | null;
+  championshipId?: string | null;
+  championshipName?: string | null;
+  athleteName?: string | null;
   eventType: NotificationEventTypeServer;
   recipientSlot: NotificationRecipientSlotServer;
   channel: NotificationChannelServer;
   status: NotificationDeliveryStatusServer;
+  attemptNumber?: number;
   provider: string;
   providerMessageId?: string | null;
   errorMessage?: string | null;
   createdAt: string;
   sentAt?: string | null;
+}
+
+export interface ServerPlayedAthletesState {
+  athleteIds: string[];
+  updatedAt: string;
+  updatedBy: string;
+  lastResetAt: string;
+  lastResetBy: string;
 }
 
 export interface ValidatedReceiptPayload {
@@ -198,6 +244,44 @@ interface RegistrationRow {
   payment_recovery_note: string | null;
   payment_linked_manually: boolean;
   payment_history: unknown;
+  championship_id?: string | null;
+  assigned_admin_slot?: string | null;
+  assigned_admin_order?: number | null;
+  assigned_at?: string | null;
+  participated_in_games?: boolean | null;
+  participated_confirmed_at?: string | null;
+  participated_confirmed_by?: string | null;
+}
+
+interface ChampionshipEditionRow {
+  id: string;
+  name: string;
+  edition_number: number;
+  status: string;
+  next_admin_slot: string;
+  assignment_sequence: number;
+  started_at: string;
+  ended_at: string | null;
+  ended_by: string | null;
+  archived_summary: unknown;
+}
+
+function rowToChampionship(row: ChampionshipEditionRow): ServerChampionshipEdition {
+  return {
+    id: String(row.id ?? 'ed_initial'),
+    name: String(row.name ?? 'Royal Cup POA — Edição 1'),
+    editionNumber: Math.max(1, Number(row.edition_number ?? 1)),
+    status: row.status === 'archived' ? 'archived' : 'active',
+    nextAdminSlot: row.next_admin_slot === 'admin2' ? 'admin2' : 'admin1',
+    assignmentSequence: Math.max(0, Number(row.assignment_sequence ?? 0)),
+    startedAt: String(row.started_at ?? new Date().toISOString()),
+    endedAt: row.ended_at ?? null,
+    endedBy: row.ended_by ?? null,
+    archivedSummary:
+      row.archived_summary && typeof row.archived_summary === 'object'
+        ? (row.archived_summary as Record<string, unknown>)
+        : {},
+  };
 }
 
 function normalizeHistory(raw: unknown): PaymentHistoryEntryServer[] {
@@ -289,11 +373,28 @@ function rowToRegistration(row: RegistrationRow): ServerAthleteRegistration {
     paymentRecoveryNote: row.payment_recovery_note ?? undefined,
     paymentLinkedManually: Boolean(row.payment_linked_manually),
     paymentHistory: normalizeHistory(row.payment_history),
+    championshipId: row.championship_id ?? undefined,
+    assignedAdminSlot:
+      row.assigned_admin_slot === 'admin1' || row.assigned_admin_slot === 'admin2'
+        ? row.assigned_admin_slot
+        : undefined,
+    assignedAdminOrder:
+      typeof row.assigned_admin_order === 'number' &&
+      Number.isFinite(row.assigned_admin_order)
+        ? Math.floor(row.assigned_admin_order)
+        : undefined,
+    assignedAt: row.assigned_at ?? undefined,
+    participatedInGames: Boolean(row.participated_in_games),
+    participatedConfirmedAt: row.participated_confirmed_at ?? undefined,
+    participatedConfirmedBy: row.participated_confirmed_by ?? undefined,
   };
 }
 
-function registrationToRow(item: ServerAthleteRegistration): RegistrationRow {
-  return {
+function registrationToRow(
+  item: ServerAthleteRegistration,
+  includeExtendedFields = true,
+): RegistrationRow {
+  const base: RegistrationRow = {
     id: item.id,
     full_name: item.fullName,
     age: item.age,
@@ -332,6 +433,16 @@ function registrationToRow(item: ServerAthleteRegistration): RegistrationRow {
       ? item.paymentHistory.slice(0, 50)
       : [],
   };
+  if (includeExtendedFields) {
+    base.championship_id = item.championshipId ?? null;
+    base.assigned_admin_slot = item.assignedAdminSlot ?? null;
+    base.assigned_admin_order = item.assignedAdminOrder ?? null;
+    base.assigned_at = item.assignedAt ?? null;
+    base.participated_in_games = Boolean(item.participatedInGames);
+    base.participated_confirmed_at = item.participatedConfirmedAt ?? null;
+    base.participated_confirmed_by = item.participatedConfirmedBy ?? null;
+  }
+  return base;
 }
 
 export function createRoyalCupStorage(options: {
@@ -358,7 +469,31 @@ export function createRoyalCupStorage(options: {
     options.rootDir,
     '.royal-cup-admin-notification-logs.json',
   );
+  const playedAthletesPath = path.resolve(
+    options.rootDir,
+    '.royal-cup-played-athletes.json',
+  );
+  const championshipsPath = path.resolve(
+    options.rootDir,
+    '.royal-cup-championships.json',
+  );
   const receiptsDir = path.resolve(options.rootDir, '.royal-cup-receipts');
+
+  // Serialized mutex queue for local-dev concurrency safety (prevents race conditions on simultaneous requests)
+  let localMutexTail: Promise<void> = Promise.resolve();
+  async function withLocalLock<T>(fn: () => Promise<T> | T): Promise<T> {
+    let release!: () => void;
+    const prev = localMutexTail;
+    localMutexTail = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
 
   const rawSupabaseUrl = process.env.SUPABASE_URL?.trim() || '';
   const supabaseUrl = /^https:\/\/[a-z0-9.-]+(:\d+)?$/i.test(
@@ -544,6 +679,27 @@ export function createRoyalCupStorage(options: {
           : undefined,
         paymentLinkedManually: Boolean(item.paymentLinkedManually),
         paymentHistory: normalizeHistory(item.paymentHistory),
+        championshipId: item.championshipId
+          ? String(item.championshipId)
+          : undefined,
+        assignedAdminSlot:
+          item.assignedAdminSlot === 'admin1' ||
+          item.assignedAdminSlot === 'admin2'
+            ? item.assignedAdminSlot
+            : undefined,
+        assignedAdminOrder:
+          typeof item.assignedAdminOrder === 'number' &&
+          Number.isFinite(item.assignedAdminOrder)
+            ? Math.floor(item.assignedAdminOrder)
+            : undefined,
+        assignedAt: item.assignedAt ? String(item.assignedAt) : undefined,
+        participatedInGames: Boolean(item.participatedInGames),
+        participatedConfirmedAt: item.participatedConfirmedAt
+          ? String(item.participatedConfirmedAt)
+          : undefined,
+        participatedConfirmedBy: item.participatedConfirmedBy
+          ? String(item.participatedConfirmedBy)
+          : undefined,
       }));
     } catch {
       return [];
@@ -557,14 +713,161 @@ export function createRoyalCupStorage(options: {
     });
   }
 
+  function readLocalChampionships(): ServerChampionshipEdition[] {
+    try {
+      if (fs.existsSync(championshipsPath)) {
+        const raw = fs.readFileSync(championshipsPath, 'utf8');
+        const parsed = JSON.parse(raw) as unknown;
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          const list = (parsed as Partial<ServerChampionshipEdition>[]).map(
+            (item, idx) => ({
+              id: String(item.id ?? `ed_${idx + 1}`),
+              name: String(item.name ?? `Royal Cup POA — Edição ${idx + 1}`),
+              editionNumber: Math.max(1, Number(item.editionNumber ?? idx + 1)),
+              status: (item.status === 'archived' ? 'archived' : 'active') as
+                | 'active'
+                | 'archived',
+              nextAdminSlot: (item.nextAdminSlot === 'admin2'
+                ? 'admin2'
+                : 'admin1') as NotificationRecipientSlotServer,
+              assignmentSequence: Math.max(
+                0,
+                Number(item.assignmentSequence ?? 0),
+              ),
+              startedAt: String(item.startedAt ?? new Date().toISOString()),
+              endedAt: item.endedAt ? String(item.endedAt) : null,
+              endedBy: item.endedBy ? String(item.endedBy) : null,
+              archivedSummary:
+                item.archivedSummary && typeof item.archivedSummary === 'object'
+                  ? (item.archivedSummary as Record<string, unknown>)
+                  : {},
+            }),
+          );
+          if (list.some((ed) => ed.status === 'active')) {
+            return list;
+          }
+        }
+      }
+    } catch {
+      // Fall through to default initial edition
+    }
+
+    const initial: ServerChampionshipEdition = {
+      id: 'ed_initial',
+      name: 'Royal Cup POA — Edição 1',
+      editionNumber: 1,
+      status: 'active',
+      nextAdminSlot: 'admin1',
+      assignmentSequence: 0,
+      startedAt: new Date().toISOString(),
+      endedAt: null,
+      endedBy: null,
+      archivedSummary: {},
+    };
+    writeLocalChampionships([initial]);
+    return [initial];
+  }
+
+  function writeLocalChampionships(list: ServerChampionshipEdition[]): void {
+    fs.writeFileSync(championshipsPath, JSON.stringify(list, null, 2), {
+      mode: 0o600,
+      encoding: 'utf8',
+    });
+  }
+
+  function ensureLocalRegistrationsBackfilled(): {
+    editions: ServerChampionshipEdition[];
+    registrations: ServerAthleteRegistration[];
+  } {
+    const editions = readLocalChampionships();
+    let active = editions.find((e) => e.status === 'active');
+    if (!active) {
+      const nextNum =
+        editions.reduce((m, e) => Math.max(m, e.editionNumber), 0) + 1;
+      active = {
+        id: `ed_${crypto.randomBytes(4).toString('hex')}`,
+        name: `Royal Cup POA — Edição ${nextNum}`,
+        editionNumber: nextNum,
+        status: 'active',
+        nextAdminSlot: 'admin1',
+        assignmentSequence: 0,
+        startedAt: new Date().toISOString(),
+        endedAt: null,
+        endedBy: null,
+        archivedSummary: {},
+      };
+      editions.unshift(active);
+    }
+
+    const regs = readLocalRegistrations();
+    const needsBackfill = regs.some(
+      (r) => !r.championshipId || !r.assignedAdminSlot,
+    );
+    if (!needsBackfill) {
+      return { editions, registrations: regs };
+    }
+
+    let seq = active.assignmentSequence;
+    const chrono = [...regs].sort((a, b) =>
+      (a.createdAt || '').localeCompare(b.createdAt || ''),
+    );
+    const updatedMap = new Map<string, ServerAthleteRegistration>();
+
+    for (const r of chrono) {
+      const champId = r.championshipId || active.id;
+      let slot = r.assignedAdminSlot;
+      let order = r.assignedAdminOrder;
+      let assignedAt = r.assignedAt;
+
+      if (!slot) {
+        seq += 1;
+        slot = seq % 2 === 1 ? 'admin1' : 'admin2';
+        order = seq;
+        assignedAt = r.createdAt || new Date().toISOString();
+      }
+      updatedMap.set(r.id, {
+        ...r,
+        championshipId: champId,
+        assignedAdminSlot: slot,
+        assignedAdminOrder: order,
+        assignedAt,
+      });
+    }
+
+    active.assignmentSequence = seq;
+    active.nextAdminSlot = seq % 2 === 0 ? 'admin1' : 'admin2';
+
+    const nextRegs = regs.map((r) => updatedMap.get(r.id) ?? r);
+    writeLocalChampionships(editions);
+    writeLocalRegistrations(nextRegs);
+    return { editions, registrations: nextRegs };
+  }
+
   function isMissingTableError(
     error: { code?: string; message?: string } | null | undefined,
   ): boolean {
     if (!error) return false;
     return (
       error.code === 'PGRST205' ||
+      error.code === 'PGRST202' ||
       error.code === '42P01' ||
-      /could not find the table/i.test(error.message || '')
+      error.code === '42883' ||
+      /could not find the table|could not find the function/i.test(
+        error.message || '',
+      )
+    );
+  }
+
+  function isMissingColumnError(
+    error: { code?: string; message?: string } | null | undefined,
+  ): boolean {
+    if (!error) return false;
+    return (
+      error.code === '42703' ||
+      error.code === 'PGRST204' ||
+      /could not find the .* column|column .* does not exist/i.test(
+        error.message || '',
+      )
     );
   }
 
@@ -677,15 +980,354 @@ export function createRoyalCupStorage(options: {
       }
     },
 
-    async listRegistrations(): Promise<ServerAthleteRegistration[]> {
+    async listChampionships(): Promise<ServerChampionshipEdition[]> {
+      if (mode === 'unconfigured') return [];
+      const readLocalSorted = () =>
+        withLocalLock(() => {
+          const { editions } = ensureLocalRegistrationsBackfilled();
+          return [...editions].sort((a, b) => b.editionNumber - a.editionNumber);
+        });
+      if (mode === 'local-dev') {
+        return readLocalSorted();
+      }
+      try {
+        const { data, error } = await supabase!
+          .from('championship_editions')
+          .select('*')
+          .order('edition_number', { ascending: false });
+        if (error) {
+          if (isMissingTableError(error)) {
+            if (!options.isProduction) {
+              return readLocalSorted();
+            }
+            return [
+              {
+                id: 'ed_initial',
+                name: 'Royal Cup POA — Edição 1',
+                editionNumber: 1,
+                status: 'active',
+                nextAdminSlot: 'admin1',
+                assignmentSequence: 0,
+                startedAt: new Date().toISOString(),
+                endedAt: null,
+                endedBy: null,
+                archivedSummary: {},
+              },
+            ];
+          }
+          throw new StorageUnavailableError(
+            'Falha ao consultar edições do campeonato no Supabase.',
+          );
+        }
+        const rows = (data as ChampionshipEditionRow[] | null) ?? [];
+        if (rows.length === 0) {
+          const created: ChampionshipEditionRow = {
+            id: 'ed_initial',
+            name: 'Royal Cup POA — Edição 1',
+            edition_number: 1,
+            status: 'active',
+            next_admin_slot: 'admin1',
+            assignment_sequence: 0,
+            started_at: new Date().toISOString(),
+            ended_at: null,
+            ended_by: null,
+            archived_summary: {},
+          };
+          await supabase!
+            .from('championship_editions')
+            .upsert(created, { onConflict: 'id' });
+          return [rowToChampionship(created)];
+        }
+        return rows.map(rowToChampionship);
+      } catch (err) {
+        if (err instanceof StorageUnavailableError) throw err;
+        return [];
+      }
+    },
+
+    async getActiveChampionship(): Promise<ServerChampionshipEdition> {
+      const list = await this.listChampionships();
+      const active = list.find((e) => e.status === 'active');
+      if (active) return active;
+      return {
+        id: 'ed_initial',
+        name: 'Royal Cup POA — Edição 1',
+        editionNumber: 1,
+        status: 'active',
+        nextAdminSlot: 'admin1',
+        assignmentSequence: 0,
+        startedAt: new Date().toISOString(),
+        endedAt: null,
+        endedBy: null,
+        archivedSummary: {},
+      };
+    },
+
+    async allocateRoundRobinAssignment(
+      registrationId?: string,
+    ): Promise<ServerRoundRobinAllocation> {
+      requireConfigured();
+
+      const allocateLocal = () =>
+        withLocalLock(() => {
+          const { editions, registrations } =
+            ensureLocalRegistrationsBackfilled();
+          if (registrationId) {
+            const existing = registrations.find((r) => r.id === registrationId);
+            if (
+              existing &&
+              existing.assignedAdminSlot &&
+              existing.championshipId
+            ) {
+              const ed = editions.find((e) => e.id === existing.championshipId);
+              return {
+                championshipId: existing.championshipId,
+                championshipName: ed?.name || 'Royal Cup POA — Edição 1',
+                assignedAdminSlot: existing.assignedAdminSlot,
+                assignedAdminOrder: existing.assignedAdminOrder ?? 1,
+                assignedAt: existing.assignedAt || existing.createdAt,
+              };
+            }
+          }
+
+          const active = editions.find((e) => e.status === 'active')!;
+          const slot: NotificationRecipientSlotServer =
+            active.nextAdminSlot === 'admin2' ? 'admin2' : 'admin1';
+          const order = active.assignmentSequence + 1;
+          const now = new Date().toISOString();
+
+          active.assignmentSequence = order;
+          active.nextAdminSlot = slot === 'admin1' ? 'admin2' : 'admin1';
+          writeLocalChampionships(editions);
+
+          return {
+            championshipId: active.id,
+            championshipName: active.name,
+            assignedAdminSlot: slot,
+            assignedAdminOrder: order,
+            assignedAt: now,
+          };
+        });
+
+      if (mode === 'local-dev') {
+        return allocateLocal();
+      }
+
+      // Supabase: chamada atomica via RPC com SELECT ... FOR UPDATE (zero race condition)
+      const { data, error } = await supabase!.rpc(
+        'allocate_registration_assignment',
+        {
+          p_registration_id: registrationId ?? null,
+        },
+      );
+
+      if (!error && Array.isArray(data) && data.length > 0) {
+        const row = data[0] as {
+          championship_id?: string;
+          championship_name?: string;
+          assigned_admin_slot?: string;
+          assigned_admin_order?: number;
+          assigned_at?: string;
+        };
+        return {
+          championshipId: String(row.championship_id || 'ed_initial'),
+          championshipName: String(
+            row.championship_name || 'Royal Cup POA — Edição 1',
+          ),
+          assignedAdminSlot:
+            row.assigned_admin_slot === 'admin2' ? 'admin2' : 'admin1',
+          assignedAdminOrder: Math.max(1, Number(row.assigned_admin_order ?? 1)),
+          assignedAt: String(row.assigned_at || new Date().toISOString()),
+        };
+      }
+
+      // Fallback seguro caso o SQL atualizado ainda nao tenha sido executado no Supabase
+      if (error && (isMissingTableError(error) || isMissingColumnError(error))) {
+        if (!options.isProduction) {
+          return allocateLocal();
+        }
+        const existing = await this.listRegistrations({ includeArchived: true });
+        const order = existing.length + 1;
+        return {
+          championshipId: 'ed_initial',
+          championshipName: 'Royal Cup POA — Edição 1',
+          assignedAdminSlot: order % 2 === 1 ? 'admin1' : 'admin2',
+          assignedAdminOrder: order,
+          assignedAt: new Date().toISOString(),
+        };
+      }
+
+      console.error(
+        '[supabase] allocateRoundRobinAssignment error:',
+        error?.code,
+        error?.message,
+      );
+      throw new StorageUnavailableError(
+        'Falha ao atribuir administrador responsável na distribuição alternada.',
+      );
+    },
+
+    async archiveAndStartNewChampionship(params: {
+      newName?: string;
+      actor: string;
+      summary: Record<string, unknown>;
+    }): Promise<{
+      archivedEdition: { id: string | null; name: string | null };
+      newEdition: ServerChampionshipEdition;
+    }> {
+      requireConfigured();
+      const newEditionId = `ed_${crypto.randomBytes(5).toString('hex')}`;
+      const cleanName = (params.newName ?? '').trim().slice(0, 120);
+      const cleanActor = (params.actor ?? 'Administração').trim().slice(0, 80);
+
+      const archiveLocal = () =>
+        withLocalLock(() => {
+          const { editions } = ensureLocalRegistrationsBackfilled();
+          const current = editions.find((e) => e.status === 'active') ?? null;
+          const now = new Date().toISOString();
+          let nextNum = 1;
+          if (current) {
+            current.status = 'archived';
+            current.endedAt = now;
+            current.endedBy = cleanActor;
+            current.archivedSummary = params.summary;
+            nextNum = current.editionNumber + 1;
+          } else {
+            nextNum =
+              editions.reduce((m, e) => Math.max(m, e.editionNumber), 0) + 1;
+          }
+
+          const newEdition: ServerChampionshipEdition = {
+            id: newEditionId,
+            name: cleanName || `Royal Cup POA — Edição ${nextNum}`,
+            editionNumber: nextNum,
+            status: 'active',
+            nextAdminSlot: 'admin1',
+            assignmentSequence: 0,
+            startedAt: now,
+            endedAt: null,
+            endedBy: null,
+            archivedSummary: {},
+          };
+          editions.unshift(newEdition);
+          writeLocalChampionships(editions);
+
+          return {
+            archivedEdition: {
+              id: current?.id ?? null,
+              name: current?.name ?? null,
+            },
+            newEdition,
+          };
+        });
+
+      if (mode === 'local-dev') {
+        return archiveLocal();
+      }
+
+      const { data, error } = await supabase!.rpc(
+        'archive_championship_and_start_new',
+        {
+          p_new_edition_id: newEditionId,
+          p_new_name: cleanName || null,
+          p_actor: cleanActor,
+          p_summary: params.summary ?? {},
+        },
+      );
+
+      if (error || !Array.isArray(data) || data.length === 0) {
+        if (error && isMissingTableError(error)) {
+          if (!options.isProduction) {
+            return archiveLocal();
+          }
+          throw new StorageUnavailableError(
+            'Execute o SQL atualizado (supabase/schema.sql) no SQL Editor do Supabase para habilitar o gerenciamento e arquivamento de edições.',
+          );
+        }
+        console.error(
+          '[supabase] archiveAndStartNewChampionship error:',
+          error?.code,
+          error?.message,
+        );
+        throw new StorageUnavailableError(
+          'Falha ao encerrar a edição atual e iniciar o novo campeonato no Supabase.',
+        );
+      }
+
+      const row = data[0] as {
+        archived_id?: string | null;
+        archived_name?: string | null;
+        new_id?: string;
+        new_name?: string;
+        new_edition_number?: number;
+        started_at?: string;
+      };
+
+      return {
+        archivedEdition: {
+          id: row.archived_id ?? null,
+          name: row.archived_name ?? null,
+        },
+        newEdition: {
+          id: String(row.new_id || newEditionId),
+          name: String(row.new_name || cleanName || 'Royal Cup POA'),
+          editionNumber: Math.max(1, Number(row.new_edition_number ?? 1)),
+          status: 'active',
+          nextAdminSlot: 'admin1',
+          assignmentSequence: 0,
+          startedAt: String(row.started_at || new Date().toISOString()),
+          endedAt: null,
+          endedBy: null,
+          archivedSummary: {},
+        },
+      };
+    },
+
+    async listRegistrations(filter?: {
+      championshipId?: string;
+      includeArchived?: boolean;
+    }): Promise<ServerAthleteRegistration[]> {
       requireConfigured();
       if (mode === 'local-dev') {
-        return readLocalRegistrations();
+        return withLocalLock(() => {
+          const { editions, registrations } =
+            ensureLocalRegistrationsBackfilled();
+          if (filter?.includeArchived) {
+            return registrations;
+          }
+          const targetId =
+            filter?.championshipId ||
+            editions.find((e) => e.status === 'active')?.id;
+          if (!targetId) return registrations;
+          return registrations.filter((r) => r.championshipId === targetId);
+        });
       }
-      const { data, error } = await supabase!
+
+      const targetChampId = filter?.includeArchived
+        ? null
+        : filter?.championshipId || (await this.getActiveChampionship()).id;
+
+      let query = supabase!
         .from('registrations')
         .select('*')
         .order('created_at', { ascending: false });
+
+      if (targetChampId) {
+        query = query.eq('championship_id', targetChampId);
+      }
+
+      let { data, error } = await query;
+
+      // Compatibilidade se championship_id ainda nao existir no Supabase
+      if (error && isMissingColumnError(error)) {
+        const fallback = await supabase!
+          .from('registrations')
+          .select('*')
+          .order('created_at', { ascending: false });
+        data = fallback.data;
+        error = fallback.error;
+      }
+
       if (error) {
         if (isMissingTableError(error)) {
           if (!options.isProduction) {
@@ -708,7 +1350,10 @@ export function createRoyalCupStorage(options: {
     ): Promise<ServerAthleteRegistration | null> {
       requireConfigured();
       if (mode === 'local-dev') {
-        return readLocalRegistrations().find((r) => r.id === id) ?? null;
+        return withLocalLock(() => {
+          const { registrations } = ensureLocalRegistrationsBackfilled();
+          return registrations.find((r) => r.id === id) ?? null;
+        });
       }
       const { data, error } = await supabase!
         .from('registrations')
@@ -734,13 +1379,23 @@ export function createRoyalCupStorage(options: {
     async insertRegistration(entry: ServerAthleteRegistration): Promise<void> {
       requireConfigured();
       if (mode === 'local-dev') {
-        const existing = readLocalRegistrations();
-        writeLocalRegistrations([entry, ...existing]);
+        await withLocalLock(() => {
+          const existing = readLocalRegistrations();
+          writeLocalRegistrations([entry, ...existing]);
+        });
         return;
       }
-      const { error } = await supabase!
+      let { error } = await supabase!
         .from('registrations')
-        .insert(registrationToRow(entry));
+        .insert(registrationToRow(entry, true));
+
+      if (error && isMissingColumnError(error)) {
+        const retry = await supabase!
+          .from('registrations')
+          .insert(registrationToRow(entry, false));
+        error = retry.error;
+      }
+
       if (error) {
         if (isMissingTableError(error)) {
           if (!options.isProduction) {
@@ -766,18 +1421,29 @@ export function createRoyalCupStorage(options: {
     async updateRegistration(entry: ServerAthleteRegistration): Promise<void> {
       requireConfigured();
       if (mode === 'local-dev') {
-        const existing = readLocalRegistrations();
-        const idx = existing.findIndex((item) => item.id === entry.id);
-        if (idx === -1) return;
-        existing[idx] = entry;
-        writeLocalRegistrations(existing);
+        await withLocalLock(() => {
+          const existing = readLocalRegistrations();
+          const idx = existing.findIndex((item) => item.id === entry.id);
+          if (idx === -1) return;
+          existing[idx] = entry;
+          writeLocalRegistrations(existing);
+        });
         return;
       }
-      const row = registrationToRow(entry);
-      const { error } = await supabase!
+      const row = registrationToRow(entry, true);
+      let { error } = await supabase!
         .from('registrations')
         .update(row)
         .eq('id', entry.id);
+
+      if (error && isMissingColumnError(error)) {
+        const retry = await supabase!
+          .from('registrations')
+          .update(registrationToRow(entry, false))
+          .eq('id', entry.id);
+        error = retry.error;
+      }
+
       if (error) {
         if (isMissingTableError(error)) {
           if (!options.isProduction) {
@@ -799,7 +1465,7 @@ export function createRoyalCupStorage(options: {
         ) {
           // Graceful compatibility if an existing Supabase table hasn't updated its CHECK constraint yet
           const fallbackRow: RegistrationRow = {
-            ...row,
+            ...registrationToRow(entry, false),
             payment_status: 'awaiting_payment',
           };
           const fallbackRes = await supabase!
@@ -1206,6 +1872,9 @@ export function createRoyalCupStorage(options: {
       id: string;
       dedupKey: string;
       registrationId?: string | null;
+      championshipId?: string | null;
+      championshipName?: string | null;
+      athleteName?: string | null;
       eventType: NotificationEventTypeServer;
       recipientSlot: NotificationRecipientSlotServer;
       channel: NotificationChannelServer;
@@ -1228,35 +1897,43 @@ export function createRoyalCupStorage(options: {
       const writeLocalLogs = (list: ServerAdminNotificationLog[]) => {
         fs.writeFileSync(
           adminNotificationLogsPath,
-          JSON.stringify(list.slice(0, 200), null, 2),
+          JSON.stringify(list.slice(0, 500), null, 2),
           { mode: 0o600, encoding: 'utf8' },
         );
       };
 
-      const reserveLocal = (): { reserved: boolean; duplicate: boolean } => {
-        const list = readLocalLogs();
-        if (entry.eventType !== 'test') {
-          const alreadyExists = list.some(
-            (item) =>
-              item.dedupKey === entry.dedupKey &&
-              (item.status === 'pending' || item.status === 'sent'),
-          );
-          if (alreadyExists) {
-            return { reserved: false, duplicate: true };
+      const reserveLocal = async (): Promise<{
+        reserved: boolean;
+        duplicate: boolean;
+      }> =>
+        withLocalLock(() => {
+          const list = readLocalLogs();
+          if (entry.eventType !== 'test') {
+            const alreadyExists = list.some(
+              (item) =>
+                item.dedupKey === entry.dedupKey &&
+                (item.status === 'pending' || item.status === 'sent'),
+            );
+            if (alreadyExists) {
+              return { reserved: false, duplicate: true };
+            }
           }
-        }
-        writeLocalLogs([
-          {
-            ...entry,
-            status: 'pending',
-            providerMessageId: null,
-            errorMessage: null,
-            sentAt: null,
-          },
-          ...list,
-        ]);
-        return { reserved: true, duplicate: false };
-      };
+          const prevAttempts = list.filter(
+            (item) => item.dedupKey === entry.dedupKey,
+          ).length;
+          writeLocalLogs([
+            {
+              ...entry,
+              status: 'pending',
+              attemptNumber: prevAttempts + 1,
+              providerMessageId: null,
+              errorMessage: null,
+              sentAt: null,
+            },
+            ...list,
+          ]);
+          return { reserved: true, duplicate: false };
+        });
 
       if (mode === 'unconfigured') {
         return { reserved: false, duplicate: false };
@@ -1265,20 +1942,48 @@ export function createRoyalCupStorage(options: {
         return reserveLocal();
       }
 
-      const { error } = await supabase!
+      const fullRow = {
+        id: entry.id,
+        dedup_key: entry.dedupKey,
+        registration_id:
+          entry.eventType === 'test' ? null : entry.registrationId ?? null,
+        championship_id: entry.championshipId ?? null,
+        championship_name: entry.championshipName ?? null,
+        athlete_name: entry.athleteName ?? null,
+        event_type: entry.eventType,
+        recipient_slot: entry.recipientSlot,
+        channel: entry.channel,
+        status: 'pending',
+        provider: entry.provider,
+        created_at: entry.createdAt,
+      };
+
+      let { error } = await supabase!
         .from('admin_notification_logs')
-        .insert({
-          id: entry.id,
-          dedup_key: entry.dedupKey,
-          registration_id:
-            entry.eventType === 'test' ? null : entry.registrationId ?? null,
-          event_type: entry.eventType,
-          recipient_slot: entry.recipientSlot,
-          channel: entry.channel,
-          status: 'pending',
-          provider: entry.provider,
-          created_at: entry.createdAt,
-        });
+        .insert(fullRow);
+
+      if (error && isMissingColumnError(error)) {
+        const legacyRetry = await supabase!
+          .from('admin_notification_logs')
+          .insert({
+            id: entry.id,
+            dedup_key: entry.dedupKey,
+            registration_id:
+              entry.eventType === 'test' ? null : entry.registrationId ?? null,
+            event_type:
+              entry.eventType === 'registration_created' ||
+              entry.eventType === 'receipt_attached' ||
+              entry.eventType === 'test'
+                ? entry.eventType
+                : 'receipt_attached',
+            recipient_slot: entry.recipientSlot,
+            channel: entry.channel,
+            status: 'pending',
+            provider: entry.provider,
+            created_at: entry.createdAt,
+          });
+        error = legacyRetry.error;
+      }
 
       if (error) {
         if (error.code === '23505') {
@@ -1293,45 +1998,125 @@ export function createRoyalCupStorage(options: {
       return { reserved: true, duplicate: false };
     },
 
+    async recordUnconfiguredNotificationLog(entry: {
+      id: string;
+      dedupKey: string;
+      registrationId?: string | null;
+      championshipId?: string | null;
+      championshipName?: string | null;
+      athleteName?: string | null;
+      eventType: NotificationEventTypeServer;
+      recipientSlot: NotificationRecipientSlotServer;
+      channel: NotificationChannelServer;
+      provider: string;
+      errorMessage: string;
+      createdAt: string;
+    }): Promise<void> {
+      const writeLocal = async () =>
+        withLocalLock(() => {
+          try {
+            let list: ServerAdminNotificationLog[] = [];
+            if (fs.existsSync(adminNotificationLogsPath)) {
+              const parsed = JSON.parse(
+                fs.readFileSync(adminNotificationLogsPath, 'utf8'),
+              ) as unknown;
+              if (Array.isArray(parsed)) {
+                list = parsed as ServerAdminNotificationLog[];
+              }
+            }
+            const next: ServerAdminNotificationLog[] = [
+              {
+                ...entry,
+                status: 'unconfigured',
+                attemptNumber: 1,
+                providerMessageId: null,
+                sentAt: null,
+              },
+              ...list,
+            ];
+            fs.writeFileSync(
+              adminNotificationLogsPath,
+              JSON.stringify(next.slice(0, 500), null, 2),
+              { mode: 0o600, encoding: 'utf8' },
+            );
+          } catch {
+            // Best-effort
+          }
+        });
+
+      if (mode === 'unconfigured') return;
+      if (mode === 'local-dev') {
+        await writeLocal();
+        return;
+      }
+
+      try {
+        const { error } = await supabase!
+          .from('admin_notification_logs')
+          .insert({
+            id: entry.id,
+            dedup_key: `${entry.dedupKey}:unconfigured:${Date.now()}`,
+            registration_id:
+              entry.eventType === 'test' ? null : entry.registrationId ?? null,
+            championship_id: entry.championshipId ?? null,
+            championship_name: entry.championshipName ?? null,
+            athlete_name: entry.athleteName ?? null,
+            event_type: entry.eventType,
+            recipient_slot: entry.recipientSlot,
+            channel: entry.channel,
+            status: 'unconfigured',
+            provider: entry.provider,
+            error_message: entry.errorMessage.slice(0, 300),
+            created_at: entry.createdAt,
+          });
+        if (error && isMissingTableError(error) && !options.isProduction) {
+          await writeLocal();
+        }
+      } catch {
+        // Best-effort
+      }
+    },
+
     async finalizeNotificationLog(
       id: string,
       update: {
-        status: 'sent' | 'failed';
+        status: 'sent' | 'failed' | 'unconfigured';
         providerMessageId?: string | null;
         errorMessage?: string | null;
         sentAt?: string | null;
       },
     ): Promise<void> {
-      const finalizeLocal = () => {
-        try {
-          if (!fs.existsSync(adminNotificationLogsPath)) return;
-          const raw = fs.readFileSync(adminNotificationLogsPath, 'utf8');
-          const parsed = JSON.parse(raw) as ServerAdminNotificationLog[];
-          if (!Array.isArray(parsed)) return;
-          const next = parsed.map((item) =>
-            item.id === id
-              ? {
-                  ...item,
-                  status: update.status,
-                  providerMessageId: update.providerMessageId ?? null,
-                  errorMessage: update.errorMessage ?? null,
-                  sentAt: update.sentAt ?? null,
-                }
-              : item,
-          );
-          fs.writeFileSync(
-            adminNotificationLogsPath,
-            JSON.stringify(next.slice(0, 200), null, 2),
-            { mode: 0o600, encoding: 'utf8' },
-          );
-        } catch {
-          // Best-effort log update
-        }
-      };
+      const finalizeLocal = async () =>
+        withLocalLock(() => {
+          try {
+            if (!fs.existsSync(adminNotificationLogsPath)) return;
+            const raw = fs.readFileSync(adminNotificationLogsPath, 'utf8');
+            const parsed = JSON.parse(raw) as ServerAdminNotificationLog[];
+            if (!Array.isArray(parsed)) return;
+            const next = parsed.map((item) =>
+              item.id === id
+                ? {
+                    ...item,
+                    status: update.status,
+                    providerMessageId: update.providerMessageId ?? null,
+                    errorMessage: update.errorMessage ?? null,
+                    sentAt: update.sentAt ?? null,
+                  }
+                : item,
+            );
+            fs.writeFileSync(
+              adminNotificationLogsPath,
+              JSON.stringify(next.slice(0, 500), null, 2),
+              { mode: 0o600, encoding: 'utf8' },
+            );
+          } catch {
+            // Best-effort log update
+          }
+        });
 
       if (mode === 'unconfigured') return;
       if (mode === 'local-dev') {
-        finalizeLocal();
+        await finalizeLocal();
         return;
       }
 
@@ -1348,7 +2133,7 @@ export function createRoyalCupStorage(options: {
           })
           .eq('id', id);
         if (error && isMissingTableError(error) && !options.isProduction) {
-          finalizeLocal();
+          await finalizeLocal();
         }
       } catch {
         // Best-effort log update
@@ -1356,9 +2141,9 @@ export function createRoyalCupStorage(options: {
     },
 
     async listAdminNotificationLogs(
-      limit = 40,
+      limit = 150,
     ): Promise<ServerAdminNotificationLog[]> {
-      const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+      const safeLimit = Math.max(1, Math.min(300, Math.floor(limit)));
       const readLocalLogs = (): ServerAdminNotificationLog[] => {
         try {
           if (!fs.existsSync(adminNotificationLogsPath)) return [];
@@ -1376,13 +2161,26 @@ export function createRoyalCupStorage(options: {
       if (mode === 'local-dev') return readLocalLogs();
 
       try {
-        const { data, error } = await supabase!
+        let { data, error } = await supabase!
           .from('admin_notification_logs')
           .select(
-            'id, dedup_key, registration_id, event_type, recipient_slot, channel, status, provider, provider_message_id, error_message, created_at, sent_at',
+            'id, dedup_key, registration_id, championship_id, championship_name, athlete_name, event_type, recipient_slot, channel, status, attempt_number, provider, provider_message_id, error_message, created_at, sent_at',
           )
           .order('created_at', { ascending: false })
           .limit(safeLimit);
+
+        if (error && isMissingColumnError(error)) {
+          const fallback = await supabase!
+            .from('admin_notification_logs')
+            .select(
+              'id, dedup_key, registration_id, event_type, recipient_slot, channel, status, provider, provider_message_id, error_message, created_at, sent_at',
+            )
+            .order('created_at', { ascending: false })
+            .limit(safeLimit);
+          data = fallback.data as typeof data;
+          error = fallback.error;
+        }
+
         if (error) {
           if (isMissingTableError(error) && !options.isProduction) {
             return readLocalLogs();
@@ -1394,10 +2192,14 @@ export function createRoyalCupStorage(options: {
             id: string;
             dedup_key: string;
             registration_id: string | null;
+            championship_id?: string | null;
+            championship_name?: string | null;
+            athlete_name?: string | null;
             event_type: string;
             recipient_slot: string;
             channel: string;
             status: string;
+            attempt_number?: number | null;
             provider: string;
             provider_message_id: string | null;
             error_message: string | null;
@@ -1408,16 +2210,29 @@ export function createRoyalCupStorage(options: {
           id: String(row.id),
           dedupKey: String(row.dedup_key),
           registrationId: row.registration_id,
+          championshipId: row.championship_id ?? null,
+          championshipName: row.championship_name ?? null,
+          athleteName: row.athlete_name ?? null,
           eventType:
-            row.event_type === 'receipt_attached' || row.event_type === 'test'
+            row.event_type === 'receipt_attached' ||
+            row.event_type === 'payment_updated' ||
+            row.event_type === 'registration_confirmed' ||
+            row.event_type === 'test'
               ? row.event_type
               : 'registration_created',
           recipientSlot: row.recipient_slot === 'admin2' ? 'admin2' : 'admin1',
           channel: row.channel === 'whatsapp' ? 'whatsapp' : 'email',
           status:
-            row.status === 'sent' || row.status === 'failed'
+            row.status === 'sent' ||
+            row.status === 'failed' ||
+            row.status === 'unconfigured'
               ? row.status
               : 'pending',
+          attemptNumber:
+            typeof row.attempt_number === 'number' &&
+            Number.isFinite(row.attempt_number)
+              ? row.attempt_number
+              : 1,
           provider: String(row.provider ?? ''),
           providerMessageId: row.provider_message_id,
           errorMessage: row.error_message,
@@ -1426,6 +2241,106 @@ export function createRoyalCupStorage(options: {
         }));
       } catch {
         return [];
+      }
+    },
+
+    async readPlayedAthletesState(): Promise<ServerPlayedAthletesState> {
+      const empty: ServerPlayedAthletesState = {
+        athleteIds: [],
+        updatedAt: '',
+        updatedBy: '',
+        lastResetAt: '',
+        lastResetBy: '',
+      };
+
+      const normalizeState = (raw: unknown): ServerPlayedAthletesState => {
+        if (!raw || typeof raw !== 'object') return empty;
+        const obj = raw as Partial<ServerPlayedAthletesState>;
+        const rawIds = Array.isArray(obj.athleteIds) ? obj.athleteIds : [];
+        const uniqueIds = Array.from(
+          new Set(
+            rawIds
+              .filter((id): id is string => typeof id === 'string')
+              .map((id) => id.trim())
+              .filter((id) => id.length > 0 && id.length <= 120),
+          ),
+        ).slice(0, 500);
+        return {
+          athleteIds: uniqueIds,
+          updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : '',
+          updatedBy: typeof obj.updatedBy === 'string' ? obj.updatedBy : '',
+          lastResetAt:
+            typeof obj.lastResetAt === 'string' ? obj.lastResetAt : '',
+          lastResetBy:
+            typeof obj.lastResetBy === 'string' ? obj.lastResetBy : '',
+        };
+      };
+
+      const readLocal = (): ServerPlayedAthletesState => {
+        try {
+          if (!fs.existsSync(playedAthletesPath)) return empty;
+          const raw = fs.readFileSync(playedAthletesPath, 'utf8');
+          return normalizeState(JSON.parse(raw));
+        } catch {
+          return empty;
+        }
+      };
+
+      if (mode === 'unconfigured') return empty;
+      if (mode === 'local-dev') return readLocal();
+
+      try {
+        const { data, error } = await supabase!
+          .from('site_settings')
+          .select('settings_json')
+          .eq('id', 'admin_played_athletes')
+          .maybeSingle();
+        if (error) {
+          if (isMissingTableError(error) && !options.isProduction) {
+            return readLocal();
+          }
+          return empty;
+        }
+        if (!data) return empty;
+        return normalizeState((data as { settings_json?: unknown }).settings_json);
+      } catch {
+        return empty;
+      }
+    },
+
+    async writePlayedAthletesState(
+      state: ServerPlayedAthletesState,
+    ): Promise<void> {
+      requireConfigured();
+
+      const writeLocal = () => {
+        fs.writeFileSync(playedAthletesPath, JSON.stringify(state, null, 2), {
+          mode: 0o600,
+          encoding: 'utf8',
+        });
+      };
+
+      if (mode === 'local-dev') {
+        writeLocal();
+        return;
+      }
+
+      const { error } = await supabase!.from('site_settings').upsert(
+        {
+          id: 'admin_played_athletes',
+          settings_json: state,
+          updated_at: state.updatedAt || new Date().toISOString(),
+        },
+        { onConflict: 'id' },
+      );
+      if (error) {
+        if (isMissingTableError(error) && !options.isProduction) {
+          writeLocal();
+          return;
+        }
+        throw new StorageUnavailableError(
+          'Falha ao salvar lista de atletas que já jogaram no banco de dados.',
+        );
       }
     },
   };

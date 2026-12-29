@@ -4680,6 +4680,16 @@ export function AdminPanel({
             <AdminNotificationsTab
               sessionToken={sessionToken}
               onToast={showToast}
+              onChampionshipStarted={(newEditionName) => {
+                onUpdateDb((prev) => ({
+                  ...prev,
+                  settings: {
+                    ...prev.settings,
+                    editionLabel: newEditionName || prev.settings.editionLabel,
+                  },
+                  registrations: [],
+                }));
+              }}
             />
           )}
         </div>
